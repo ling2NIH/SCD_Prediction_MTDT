@@ -75,7 +75,8 @@ model_copy.eval()
 x_mean = np.load("./utils/data_info/x_mean.npy")
 x_std = np.load("./utils/data_info/x_std.npy")
 feature_name = np.load("./utils/data_info/feature_name.npy", allow_pickle=True)
-X_example = pd.read_csv("./utils/data_examples/example_scd_data.csv")
+example_csv_path = "./utils/data_examples/example_scd_data.csv"
+X_example = pd.read_csv(example_csv_path)
 calibration_example = pd.read_csv("./utils/data_examples/example_scd_for_calibration.csv")
 batch_basis_eval = np.load("./utils/data_info/batch_basis_eval.npy")
 mean_list = np.load("./utils/data_info/mean_long.npy")
@@ -228,6 +229,7 @@ def create_trajectory_plot(
     original_band=None,
     updated_band=None,
     alpha=0.05,
+    patient_label=None,
 ):
     batch_basis_eval_tensor = paddle.to_tensor(batch_basis_eval, dtype='float32')
     pred_time = np.linspace(0, 3, 100)
@@ -345,10 +347,12 @@ def create_trajectory_plot(
         if col == 1:
             fig.update_yaxes(title_text="Values", title_font=dict(size=10), title_standoff=2, row=row, col=col)
 
+    if patient_label is None:
+        patient_label = person_id + 1
     trajectory_title = (
-        f"Predicted 3-Year Trajectories of Risk Factors<br>Patient {person_id + 1}"
+        f"Predicted 3-Year Trajectories of Risk Factors<br>Patient {patient_label}"
         if is_mobile
-        else f"Predicted 3-Year Trajectories of Risk Factors — Patient {person_id + 1}"
+        else f"Predicted 3-Year Trajectories of Risk Factors — Patient {patient_label}"
     )
 
     fig.update_layout(
@@ -1165,7 +1169,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                         html.Span(txt, style={"fontSize": "0.82rem"})
                     ], className="mb-2") for n, txt in [
                         (1, "Download Example CSV for the required format."),
-                        (2, "Upload a CSV with 68 numeric columns."),
+                        (2, "Upload a CSV with 68 numeric features and an optional Patient ID column."),
                         (3, "Choose a prediction interval method (Conformal / Simultaneous uncertainty band / None)."),
                         (4, "If Conformal is selected, upload calibration CSV in the same panel."),
                         (5, "Click a patient row to view results in all sections:"),
@@ -1478,12 +1482,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
     prevent_initial_call=True
 )
 def download_example(n_clicks):
-
-    return dcc.send_data_frame(
-        X_example.to_csv,
-        "example_scd_data.csv",
-        index=False
-    )
+    return dcc.send_file(example_csv_path)
 
 @app.callback(
     Output("download-calibration-example-csv", "data"),
@@ -1728,23 +1727,24 @@ def predict(contents, n_load_example, filename):
         content_type, content_string = contents.split(',')
         decoded = base64.b64decode(content_string)
         df = pd.read_csv(io.StringIO(decoded.decode('utf-8')))
-    # round all values to 5 decimal places
+    patient_ids = df.pop('Patient ID') if 'Patient ID' in df else range(1, len(df) + 1)
+    expected_columns = X_example.columns.drop('Patient ID')
 
     _err_status = dbc.Badge([html.I(className="fas fa-times-circle me-1"), "Data not uploaded"],
                             color="danger", className="mt-2 px-3 py-2 w-100 text-start")
-    if not all(col in X_example.columns for col in df.columns):
+    if not df.columns.isin(expected_columns).all():
         return dash.no_update, dash.no_update, _err_status, \
                dbc.Alert("Error: columns do not match the example data.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
 
-    if not all(df.columns[i] == X_example.columns[i] for i in range(len(df.columns))):
-        return dash.no_update, dash.no_update, _err_status, \
-               dbc.Alert("Error: columns are not in the correct order.", color="danger",
-                         className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
-
     if df.shape[1] != 68:
         return dash.no_update, dash.no_update, _err_status, \
-               dbc.Alert("Please ensure the CSV contains exactly 68 numeric columns.", color="danger",
+               dbc.Alert("Please ensure the CSV contains exactly 68 numeric features.", color="danger",
+                         className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
+
+    if not df.columns.equals(expected_columns):
+        return dash.no_update, dash.no_update, _err_status, \
+               dbc.Alert("Error: columns are not in the correct order.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
 
     mask = ~np.isnan(df)
@@ -1768,10 +1768,10 @@ def predict(contents, n_load_example, filename):
     cols[-1] = "Over 15-year Mortality"
     pred_df.columns = cols
 
-    pred_df.insert(0, 'Patient ID', range(1, len(pred_df) + 1))
+    pred_df.insert(0, 'Patient ID', patient_ids)
 
     df_features = df.copy()
-    df_features.insert(0, 'Patient ID', range(1, len(df) + 1))
+    df_features.insert(0, 'Patient ID', patient_ids)
     coefficients_np = [c.numpy().tolist() for c in coefficients]
     _tbl_header = {
         'backgroundColor': '#003087', 'color': 'white',
@@ -1968,6 +1968,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
     plot_mc = bool(selected_method == 'mc')
 
     i = active_cell['row']
+    patient_label = memory['pred_df'][i]['Patient ID']
     mortality = np.array([
         [v for k, v in row.items() if k != 'Patient ID']
         for row in memory['pred_df']
@@ -1986,7 +1987,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
 
     fig = go.Figure()
     fig.add_trace(go.Scatter(
-        x=x, y=y, mode='lines+markers', name=f'Patient {i + 1}',
+        x=x, y=y, mode='lines+markers', name=f'Patient {patient_label}',
         line=dict(color="#0067B1", width=2.5),
         marker=dict(size=7, color="#0067B1", line=dict(color="white", width=1.5))
     ))
@@ -2083,7 +2084,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
         fig.data[0].hovertemplate = "%{y:.2f}<extra>%{fullData.name}</extra>"
 
     fig.update_layout(
-        title=dict(text=f'Cumulative Mortality Risk — Patient {i + 1}',
+        title=dict(text=f'Cumulative Mortality Risk — Patient {patient_label}',
                    font=dict(size=15, color="#003087", family="Segoe UI, Arial")),
         xaxis_title='Year',
         template='plotly_white',
@@ -2161,6 +2162,7 @@ def plot_trajectory(active_cell, alpha_value, memory, window_width, interval_met
     fig = create_trajectory_plot(
         i,
         coeffcients,
+        patient_label=memory['pred_df'][i]['Patient ID'],
         window_width=window_width,
         original_band=original_band,
         alpha=alpha_value,
@@ -2218,7 +2220,7 @@ def show_shap(active_cell, memory):
         html.Div([
             html.Div([
                 html.I(className="fas fa-water me-2 text-primary"),
-                html.Span(f"SHAP Waterfall — Patient {i + 1}",
+                html.Span(f"SHAP Waterfall — Patient {memory['pred_df'][i]['Patient ID']}",
                           style={"fontWeight": "600", "fontSize": "1rem"})
             ], style={"marginBottom": "10px"}),
             html.Img(src=img, style={
@@ -2562,7 +2564,7 @@ def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, ind
     mobile_height = get_mobile_43_height(window_width) if is_mobile else 500
 
     fig.update_layout(
-        title=dict(text=f'Updated Cumulative Mortality<br>Modified Patient {index + 1}',
+        title=dict(text=f"Updated Cumulative Mortality<br>Modified Patient {memory_current['pred_df'][index]['Patient ID']}",
                    font=dict(size=15, color="#003087", family="Segoe UI, Arial"),
                    y=title_y, x=0.5, xanchor='center', yanchor='top', pad=dict(t=2, b=0)),
         xaxis_title='Year',
@@ -2687,6 +2689,7 @@ def update_plot_trajectory(n_clicks, alpha_value, memory, index, window_width, i
     fig = create_trajectory_plot(
         index,
         coeffcients,
+        patient_label=memory['pred_df'][index]['Patient ID'],
         updated_coeffcients=updated_coeffcients,
         window_width=window_width,
         original_band=original_band,
@@ -2783,7 +2786,7 @@ def update_shap(n_clicks, edited_data, memory, index, current_order, original_ro
     return html.Div([
         html.Div([
             html.I(className="fas fa-water me-2 text-danger"),
-            html.Span(f"Updated SHAP Waterfall — Modified Patient {index + 1}",
+            html.Span(f"Updated SHAP Waterfall — Modified Patient {memory['pred_df'][index]['Patient ID']}",
                       style={"fontWeight": "600", "fontSize": "1rem", "color": "#C8102E"})
         ], style={"marginBottom": "10px"}),
         change_summary,
