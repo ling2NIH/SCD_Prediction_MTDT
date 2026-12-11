@@ -44,20 +44,21 @@ def build_feature_editor(values, observed, patient_id):
         else:
             control = dbc.Input(id=control_id, type="number", step="any", size="sm",
                                 value=value, disabled=not checked, placeholder="Enter value")
-        rows.append(html.Tr([
-            html.Th(label, scope="row"),
-            html.Td(dbc.Checkbox(
+        rows.append(html.Div([
+            html.Span(label, className="feature-edit-name"),
+            html.Div(dbc.Checkbox(
                 id={"type": "edit-observed", "feature": key}, value=checked,
                 label=f"{label} observed", label_class_name="visually-hidden",
             ), className="observed-cell"),
-            html.Td(html.Label([html.Span(label, className="visually-hidden"), control],
-                               className="feature-value-label")),
-        ], id={"type": "edit-feature-row", "feature": key}))
-    table = html.Table([
-        html.Thead(html.Tr([html.Th(title, scope="col") for title in ("Variable", "Observed", "Value")])),
-        html.Tbody(rows),
-    ], className="feature-edit-table", **{"aria-label": f"Edit features for patient {patient_id}"})
-    return html.Div(table, className="feature-edit-scroll")
+            html.Label([html.Span(label, className="visually-hidden"), control],
+                       className="feature-value-label"),
+        ], id={"type": "edit-feature-row", "feature": key}, className="feature-edit-line"))
+    headings = [html.Div([html.Span(title) for title in ("Variable", "Observed", "Value")],
+                         className="feature-edit-line") for _ in range(2)]
+    return html.Div([
+        html.Div(headings, className="feature-edit-headings", **{"aria-hidden": "true"}),
+        html.Div(rows, className="feature-edit-grid"),
+    ], className="feature-edit-scroll", role="group", **{"aria-label": f"Edit features for patient {patient_id}"})
 
 
 def collect_feature_edits(values, observed):
