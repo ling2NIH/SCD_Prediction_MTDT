@@ -1,5 +1,5 @@
 import dash
-from dash import html, dcc, dash_table, Input, Output, State
+from dash import ALL, MATCH, html, dcc, dash_table, Input, Output, State
 import dash_bootstrap_components as dbc
 import pandas as pd
 import numpy as np
@@ -13,6 +13,7 @@ import base64
 import time
 import dill
 import matplotlib.pyplot as plt
+from utils.feature_editor import build_feature_editor, collect_feature_edits, field_name, format_edit_value
 from utils.feature_labels import CALIBRATION_KEYS_BY_LABEL, MODEL_KEYS_BY_LABEL, display_label
 from utils.model import *
 import shap_v2
@@ -773,6 +774,27 @@ app.index_string = """
                 font-family: "Segoe UI", Arial, sans-serif;
             }
 
+
+      .feature-edit-scroll { max-height: min(54vh, 540px); overflow-y: auto; border: 1px solid #d9e2ec; border-radius: 8px; }
+      .feature-edit-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: .88rem; }
+      .feature-edit-table thead th { position: sticky; top: 0; z-index: 1; background: #eaf2fa; color: #003087; }
+      .feature-edit-table th, .feature-edit-table td { text-align: left; padding: .45rem .65rem; vertical-align: middle; }
+      .feature-edit-table th:first-child { width: 52%; overflow-wrap: anywhere; }
+      .feature-edit-table th:nth-child(2), .feature-edit-table .observed-cell { width: 6rem; text-align: center; }
+      .feature-edit-table tbody th { font-weight: 500; }
+      .feature-edit-table tbody tr { background: white; }
+      .feature-edit-table tbody tr:nth-child(even) { background: #f5f8fb; }
+      .feature-edit-table .form-check { display: inline-flex; padding: 0; margin: 0; }
+      .feature-edit-table .form-check-input { float: none; margin: 0; width: 1.1rem; height: 1.1rem; }
+      .feature-value-label { display: block; margin: 0; }
+      .feature-edit-table [hidden] { display: none !important; }
+      @media (max-width: 576px) {
+        .feature-edit-table { font-size: .8rem; }
+        .feature-edit-table th, .feature-edit-table td { padding: .4rem .25rem; }
+        .feature-edit-table th:first-child { width: 45%; }
+        .feature-edit-table th:nth-child(2), .feature-edit-table .observed-cell { width: 4.1rem; }
+      }
+
       /* ── upload drop-zone ── */
       .upload-zone {
         width: 100%; height: 80px; line-height: 80px;
@@ -970,6 +992,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
     dcc.Store(id='memory-calibration'),
     dcc.Store(id='current-patient-index'),
     dcc.Store(id='edited-row'),
+    dcc.Store(id='applied-edits'),
     dcc.Store(id='current-order'),
     dcc.Store(id='Current-coefficients'),
     dcc.Store(id='Current-mortality'),
@@ -1378,7 +1401,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                 html.Div([
                                     dbc.Alert([
                                         html.I(className="fas fa-info-circle me-2 text-primary"),
-                                        "Search and edit feature values below, then click 'Update Analysis' to see the revised predictions."
+                                        "Check Observed to use a value. Clear it to treat the value as missing. Uploaded values, including imputed values, start checked."
                                     ], color="light", className="py-2 px-3 border mb-2",
                                        style={"fontSize": "0.85rem", "borderRadius": "8px",
                                               "borderColor": "#bee2ff !important"}),
@@ -1395,12 +1418,14 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                                    "fontSize": "0.9rem"}),
                                         dbc.Button(
                                             html.I(className="fas fa-times"),
-                                            id='feature-search-clear',
+                                            id='feature-search-clear', title="Clear search",
                                             color="outline-secondary", size="sm",
                                             style={"borderColor": "#dee2e6"}),
                                     ], className="mb-2"),
-                                    html.Div(id='feature-editor',
-                                             style={"overflowX": "auto", "width": "100%"}),
+                                    html.Div(id='feature-editor'),
+                                    html.Div("No matching variables.", id="no-matching-features", hidden=True,
+                                             className="text-muted py-2", role="status"),
+                                    html.Div(id="feature-edit-error", role="alert", className="text-danger mt-2"),
                                     html.Hr(style={"borderColor": "#dee2e6"}),
                                     dbc.Button([
                                         html.I(className="fas fa-sync-alt me-2"),
@@ -1598,7 +1623,7 @@ def toggle_conformal_upload_panel(interval_method):
 # Clientside callback: signal that MC might start (patient click or update button while MC enabled)
 app.clientside_callback(
     """
-    function(active_cell, n_clicks, interval_method) {
+    function(active_cell, appliedEdits, interval_method) {
         if (interval_method === 'mc') {
             return Date.now();  // unique trigger value
         }
@@ -1607,7 +1632,7 @@ app.clientside_callback(
     """,
     Output('mc-trigger-store', 'data'),
     Input('x-table', 'active_cell'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     State('interval-method-selector', 'value'),
     prevent_initial_call=True
 )
@@ -1628,18 +1653,18 @@ app.clientside_callback(
     Input('mc-progress-interval', 'n_intervals'),
     Input('mc-trigger-store', 'data'),
     Input('x-table', 'active_cell'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     State('interval-method-selector', 'value'),
     prevent_initial_call=True
 )
-def update_mc_progress(n_intervals, trigger, active_cell, n_update_clicks, interval_method):
+def update_mc_progress(n_intervals, trigger, active_cell, applied_edits, interval_method):
     from dash import ctx
     triggered_id = ctx.triggered_id
     selected_method = interval_method or 'mc'
 
     # Robust start signal (mobile-friendly): directly react to row click/update click
     # when MC mode is active.
-    if triggered_id in ['x-table', 'update-shap-button'] and selected_method == 'mc':
+    if triggered_id in ['x-table', 'applied-edits'] and selected_method == 'mc':
         mc_progress['trigger_ts'] = time.time() * 1000.0
         return (
             {"marginTop": "8px", "display": "none"},
@@ -1876,13 +1901,13 @@ def toggle_download_button(memory):
 
 @app.callback(
     Output('update-ran', 'data'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('x-table', 'active_cell'),
     prevent_initial_call=True
 )
-def track_update_ran(n_clicks, active_cell):
+def track_update_ran(applied_edits, active_cell):
     from dash import ctx
-    if ctx.triggered_id == 'update-shap-button' and n_clicks:
+    if ctx.triggered_id == 'applied-edits' and applied_edits:
         return True
     return False   # reset when new patient row is clicked
 
@@ -1892,14 +1917,14 @@ def track_update_ran(n_clicks, active_cell):
     Input('memory-calibration', 'data'),
     Input('interval-method-selector', 'value'),
     Input('x-table', 'active_cell'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     State('update-ran', 'data'),
     State('memory-predictions', 'data'),
 )
-def toggle_slider_visibility(calib_data, interval_method, active_cell, n_clicks, update_ran, memory_predictions):
+def toggle_slider_visibility(calib_data, interval_method, active_cell, applied_edits, update_ran, memory_predictions):
     from dash import ctx
     # Hide if update was just clicked, or if update already ran and calib is being reloaded
-    if ctx.triggered_id == 'update-shap-button' and n_clicks:
+    if ctx.triggered_id == 'applied-edits' and applied_edits:
         return {"display": "none"}
     if update_ran:
         return {"display": "none"}
@@ -2192,25 +2217,9 @@ def show_shap(active_cell, memory):
     img, current_order = get_waterfall_base64(X_and_mask_eval, df_combined, i)
 
 
-    row_data = df_combined.iloc[i].to_dict()
-    _edit_tbl_hdr = {
-        'backgroundColor': '#003087', 'color': 'white',
-        'fontWeight': '600', 'textAlign': 'center', 'fontSize': '12px'
-    }
-    table = dash_table.DataTable(
-        id='editable-table',
-        columns=[{'name': display_label(k), 'id': k, 'editable': True} for k in row_data],
-        data=[row_data],
-        style_table={'overflowX': 'auto', 'borderRadius': '8px',
-                     'boxShadow': '0 1px 6px rgba(0,0,0,.08)'},
-        style_header=_edit_tbl_hdr,
-        style_cell={'padding': '7px 10px', 'minWidth': '80px',
-                    'whiteSpace': 'normal', 'fontSize': '12px',
-                    'border': '1px solid #dee2e6'},
-        style_data_conditional=[
-            {'if': {'row_index': 'odd'}, 'backgroundColor': '#f2f6fc'},
-        ],
-    )
+    row_data = df_display.iloc[i].to_dict()
+    editor = build_feature_editor(row_data, dict(zip(model_columns, memory['mask'][i])),
+                                  memory['pred_df'][i]['Patient ID'])
 
     return (
         html.Div([
@@ -2226,7 +2235,7 @@ def show_shap(active_cell, memory):
             }),
             html.Hr(style={"borderColor": "#dee2e6"})
         ]),
-        table,
+        editor,
         i,
         row_data,
         current_order
@@ -2259,27 +2268,28 @@ def show_edit_button(index):
 @app.callback(
     Output('feature-offcanvas', 'is_open'),
     Input('btn-open-editor', 'n_clicks'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
+    Input('x-table', 'active_cell'),
     State('feature-offcanvas', 'is_open'),
     prevent_initial_call=True
 )
-def toggle_offcanvas(open_clicks, update_clicks, is_open):
+def toggle_offcanvas(open_clicks, applied_edits, active_cell, is_open):
     from dash import ctx
     if ctx.triggered_id == 'btn-open-editor':
         return True
-    if ctx.triggered_id == 'update-shap-button':
+    if ctx.triggered_id in ('applied-edits', 'x-table'):
         return False
     return is_open
 
 @app.callback(
     Output('alpha-container-updated', 'style'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('memory-calibration', 'data'),
     Input('interval-method-selector', 'value'),
     State('current-patient-index', 'data'),
     State('update-ran', 'data'),
 )
-def toggle_slider_visibility_updated(n_clicks, calib_data, interval_method, index, update_ran):
+def toggle_slider_visibility_updated(applied_edits, calib_data, interval_method, index, update_ran):
     if interval_method not in ['conformal', 'mc']:
         return {"display": "none"}
     if interval_method == 'conformal' and calib_data is None:
@@ -2301,10 +2311,9 @@ def toggle_slider_visibility_updated(n_clicks, calib_data, interval_method, inde
 @app.callback(
     Output('mortality-plot-updated', 'children'),
     Output('Current-coefficients', 'data'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('alpha-slider-updated', 'value'),
     Input('memory-calibration', 'data'),
-    State('editable-table', 'data'),
     State('current-patient-index', 'data'),
     State('Current-mortality', 'data'),
     State('interval-method-selector', 'value'),
@@ -2313,19 +2322,16 @@ def toggle_slider_visibility_updated(n_clicks, calib_data, interval_method, inde
     State('update-ran', 'data'),
     prevent_initial_call=True
 )
-def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, index, current_mortality, interval_method, memory_current, window_width, update_ran):
+def update_mortality(edits, alpha_value, memory_calibration, index, current_mortality, interval_method, memory_current, window_width, update_ran):
     from dash import ctx
 
     trigger = ctx.triggered_id
     # Avoid showing "Updating mortality..." when user just switches patients.
     # Only run after update is executed, or when adjusting updated alpha afterwards.
-    if trigger == 'update-shap-button':
-        if not n_clicks:
-            raise dash.exceptions.PreventUpdate
-    elif trigger in ['alpha-slider-updated', 'memory-calibration']:
+    if trigger in ['alpha-slider-updated', 'memory-calibration']:
         if not update_ran:
             raise dash.exceptions.PreventUpdate
-    else:
+    elif trigger != 'applied-edits':
         raise dash.exceptions.PreventUpdate
 
     alpha_value = 0.05 if alpha_value is None else float(alpha_value)
@@ -2335,10 +2341,7 @@ def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, ind
     plot_interval = bool(selected_method == 'conformal' and memory_calibration is not None)
     plot_mc = bool(selected_method == 'mc')
 
-    if index is None or memory_current is None:
-        raise dash.exceptions.PreventUpdate
-
-    if not edited_data:
+    if not memory_current or not edits or edits['patient_index'] != index:
         raise dash.exceptions.PreventUpdate
 
     # Robust fallback: if current mortality store is not ready yet,
@@ -2352,9 +2355,7 @@ def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, ind
         except Exception:
             current_mortality = None
 
-    df_raw = pd.DataFrame(edited_data)
-    df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.loc[:, model_columns]
+    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
     mask = ~np.isnan(df_raw_feature)
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
@@ -2596,52 +2597,46 @@ def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, ind
     Output('interval-enabled-updated', 'data'),
     Input('alpha-slider-updated', 'value'),
     Input('memory-calibration', 'data'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     prevent_initial_call=True
 )
-def control_interval_visibility_updated(alpha_value, memory_calibration, n_clicks):
+def control_interval_visibility_updated(alpha_value, memory_calibration, applied_edits):
     from dash import ctx
     trigger = ctx.triggered_id
     if trigger == 'alpha-slider-updated' and memory_calibration is not None:
         return True
-    if trigger in ['memory-calibration', 'update-shap-button']:
+    if trigger in ['memory-calibration', 'applied-edits']:
         return False
     raise dash.exceptions.PreventUpdate
 
 @app.callback(
     Output('trajectory-plot-updated', 'children'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('alpha-slider-updated', 'value'),
     State('memory-predictions', 'data'),
     State('current-patient-index', 'data'),
     State('window-width-store', 'data'),
     State('interval-method-selector', 'value'),
-    State('editable-table', 'data'),
     State('update-ran', 'data'),
     prevent_initial_call=True
 )
-def update_plot_trajectory(n_clicks, alpha_value, memory, index, window_width, interval_method, edited_data, update_ran):
+def update_plot_trajectory(edits, alpha_value, memory, index, window_width, interval_method, update_ran):
     from dash import ctx
 
     trigger = ctx.triggered_id
-    if trigger == 'update-shap-button':
-        if not n_clicks:
-            raise dash.exceptions.PreventUpdate
-    elif trigger == 'alpha-slider-updated':
+    if trigger == 'alpha-slider-updated':
         if not update_ran:
             raise dash.exceptions.PreventUpdate
-    else:
+    elif trigger != 'applied-edits':
         raise dash.exceptions.PreventUpdate
 
-    if index is None or memory is None or not edited_data:
+    if not memory or not edits or edits['patient_index'] != index:
         raise dash.exceptions.PreventUpdate
 
     coefficients_data = memory['coefficients']
     coeffcients = [paddle.to_tensor(np.array(c), dtype='float32') for c in coefficients_data]
 
-    df_raw = pd.DataFrame(edited_data)
-    df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.loc[:, model_columns]
+    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
     mask_upd = ~np.isnan(df_raw_feature)
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
@@ -2696,21 +2691,18 @@ def update_plot_trajectory(n_clicks, alpha_value, memory, index, window_width, i
 
 @app.callback(
     Output('shap-plot-updated', 'children'),
-    Input('update-shap-button', 'n_clicks'),
-    State('editable-table', 'data'),
+    Input('applied-edits', 'data'),
     State('memory-predictions', 'data'),
     State('current-patient-index', 'data'),
     State('current-order', 'data'),
     State('edited-row', 'data'),
     prevent_initial_call=True
 )
-def update_shap(n_clicks, edited_data, memory, index, current_order, original_row):
-    if not edited_data or not memory:
+def update_shap(edits, memory, index, current_order, original_row):
+    if not memory or not edits or edits['patient_index'] != index:
         raise dash.exceptions.PreventUpdate
 
-    df_raw = pd.DataFrame(edited_data)
-    df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.loc[:, model_columns]
+    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
     mask = ~np.isnan(df_raw_feature)
@@ -2724,32 +2716,17 @@ def update_shap(n_clicks, edited_data, memory, index, current_order, original_ro
     # ── Build change summary ─────────────────────────────────────────────────
     change_items = []
     if original_row:
-        orig = {k: v for k, v in original_row.items()}
-        new_row = df_raw.iloc[0].to_dict()
-        feat_cols = list(df_raw_feature.columns)
-        for col in feat_cols:
-            orig_val = orig.get(col)
-            new_val  = new_row.get(col)
-            try:
-                orig_f = float(orig_val) if orig_val is not None else None
-                new_f  = float(new_val)  if new_val  is not None else None
-                if orig_f is not None and new_f is not None and abs(orig_f - new_f) > 1e-9:
-                    change_items.append(
-                        html.Tr([
-                            html.Td(display_label(col), style={"padding": "4px 10px",
-                                                           "fontWeight": "500"}),
-                            html.Td(f"{orig_f:.4g}", style={"padding": "4px 10px",
-                                                             "color": "#C8102E",
-                                                             "textDecoration": "line-through"}),
-                            html.Td("→",             style={"padding": "4px 6px",
-                                                             "color": "#6c757d"}),
-                            html.Td(f"{new_f:.4g}",  style={"padding": "4px 10px",
-                                                             "color": "#0067B1",
-                                                             "fontWeight": "600"}),
-                        ])
-                    )
-            except (TypeError, ValueError):
-                pass
+        for col in model_columns:
+            before = original_row[col]
+            after = edits['values'][col]
+            if before == after or (pd.isna(before) and pd.isna(after)):
+                continue
+            change_items.append(html.Tr([
+                html.Td(field_name(col), className="px-2 py-1 fw-semibold"),
+                html.Td(format_edit_value(col, before), className="px-2 py-1 text-danger text-decoration-line-through"),
+                html.Td("→", className="px-1 text-muted"),
+                html.Td(format_edit_value(col, after), className="px-2 py-1 text-primary fw-semibold"),
+            ]))
 
     change_summary = html.Div()
     if change_items:
@@ -2799,10 +2776,10 @@ def update_shap(n_clicks, edited_data, memory, index, current_order, original_ro
 # ── Toast: show when Update Analysis is clicked ─────────────────────────────
 @app.callback(
     Output('update-toast', 'is_open'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     prevent_initial_call=True
 )
-def show_update_toast(n_clicks):
+def show_update_toast(applied_edits):
     return True
 
 
@@ -2831,13 +2808,13 @@ app.clientside_callback(
 @app.callback(
     Output('wrap-mortality',  'style'),
     Output('wrap-trajectory', 'style'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('x-table', 'active_cell'),
     prevent_initial_call=True
 )
-def toggle_original_plots(n_clicks, active_cell):
+def toggle_original_plots(applied_edits, active_cell):
     from dash import ctx
-    if ctx.triggered_id == 'update-shap-button' and n_clicks:
+    if ctx.triggered_id == 'applied-edits' and applied_edits:
         return {"display": "none"}, {"display": "none"}
     return {"display": "block"}, {"display": "block"}
 
@@ -2847,13 +2824,13 @@ def toggle_original_plots(n_clicks, active_cell):
     Output('mortality-plot-updated', 'style'),
     Output('trajectory-plot-updated', 'style'),
     Output('shap-plot-updated', 'style'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('x-table', 'active_cell'),
     prevent_initial_call=True
 )
-def toggle_updated_plots_visibility(n_clicks, active_cell):
+def toggle_updated_plots_visibility(applied_edits, active_cell):
     from dash import ctx
-    if ctx.triggered_id == 'update-shap-button' and n_clicks:
+    if ctx.triggered_id == 'applied-edits' and applied_edits:
         return {"display": "block"}, {"display": "block"}, {"display": "block"}
     return {"display": "none"}, {"display": "none"}, {"display": "none"}
 
@@ -2862,38 +2839,68 @@ def toggle_updated_plots_visibility(n_clicks, active_cell):
     Output('wrap-loading-update-mortality', 'style'),
     Output('wrap-loading-update-trajectory', 'style'),
     Output('wrap-loading-update-shap', 'style'),
-    Input('update-shap-button', 'n_clicks'),
+    Input('applied-edits', 'data'),
     Input('x-table', 'active_cell'),
     prevent_initial_call=True
 )
-def toggle_updated_loading_blocks(n_clicks, active_cell):
+def toggle_updated_loading_blocks(applied_edits, active_cell):
     from dash import ctx
-    if ctx.triggered_id == 'update-shap-button' and n_clicks:
+    if ctx.triggered_id == 'applied-edits' and applied_edits:
         return {"display": "block"}, {"display": "block"}, {"display": "block"}
     return {"display": "none"}, {"display": "none"}, {"display": "none"}
 
 
-# ── Feature search: filter editable-table columns by name ────────────────────
-@app.callback(
-    Output('editable-table', 'columns'),
-    Output('feature-search', 'value'),
-    Input('feature-search', 'value'),
-    Input('feature-search-clear', 'n_clicks'),
-    State('edited-row', 'data'),
-    prevent_initial_call=True
+app.clientside_callback(
+    "function(checked) { return !checked; }",
+    Output({"type": "edit-value", "feature": MATCH}, "disabled"),
+    Input({"type": "edit-observed", "feature": MATCH}, "value"),
 )
-def search_feature_columns(search, clear_clicks, row_data):
-    from dash import ctx
-    if not row_data:
+
+app.clientside_callback(
+    "function() { return ''; }",
+    Output("feature-search", "value"),
+    Input("feature-search-clear", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
+@app.callback(
+    Output({"type": "edit-feature-row", "feature": ALL}, "hidden"),
+    Output("no-matching-features", "hidden"),
+    Input("feature-search", "value"),
+    Input({"type": "edit-feature-row", "feature": ALL}, "id"),
+)
+def filter_editor_rows(search, rows):
+    query = (search or "").strip().casefold()
+    hidden = [query not in (display_label(row["feature"]) + " " + row["feature"]).casefold()
+              for row in rows]
+    return hidden, not rows or not all(hidden)
+
+
+@app.callback(
+    Output("applied-edits", "data"),
+    Output("feature-edit-error", "children"),
+    Input("update-shap-button", "n_clicks"),
+    Input("x-table", "active_cell"),
+    State({"type": "edit-value", "feature": ALL}, "value"),
+    State({"type": "edit-observed", "feature": ALL}, "value"),
+    State("current-patient-index", "data"),
+    prevent_initial_call=True,
+)
+def apply_feature_edits(n_clicks, active_cell, values, observed, index):
+    if dash.ctx.triggered_id == "x-table":
+        return dash.no_update, ""
+    if not n_clicks or not active_cell or index != active_cell["row"]:
         raise dash.exceptions.PreventUpdate
-    all_cols = [{'name': display_label(k), 'id': k, 'editable': True} for k in row_data]
-    if ctx.triggered_id == 'feature-search-clear':
-        return all_cols, ""
-    if not search or not search.strip():
-        return all_cols, dash.no_update
-    query = search.strip().casefold()
-    filtered = [c for c in all_cols if query in c['name'].casefold() or query in c['id'].casefold()]
-    return (filtered if filtered else all_cols), dash.no_update
+    # Dash pairs each wildcard value with the ID of the component that supplied it.
+    value_fields, observed_fields = dash.ctx.states_list[:2]
+    value_map = {field["id"]["feature"]: value for field, value in zip(value_fields, values)}
+    observed_map = {field["id"]["feature"]: flag for field, flag in zip(observed_fields, observed)}
+    try:
+        edits = collect_feature_edits(value_map, observed_map)
+    except ValueError as error:
+        return dash.no_update, str(error)
+    return {"patient_index": index, "values": edits, "revision": n_clicks}, ""
 
 
 @app.callback(
