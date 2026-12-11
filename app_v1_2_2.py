@@ -1,3 +1,5 @@
+import hashlib
+import json
 import dash
 from dash import ClientsideFunction, ALL, MATCH, html, dcc, dash_table, Input, Output, State
 import dash_bootstrap_components as dbc
@@ -17,6 +19,7 @@ from uuid import uuid4
 from threading import Lock
 import logging
 import matplotlib.pyplot as plt
+from utils.prediction_inputs import read_input_metadata, observation_flags, scale_baselines, edited_inputs
 from utils.feature_editor import build_feature_editor, collect_feature_edits, field_name, format_edit_value
 from utils.feature_labels import CALIBRATION_KEYS_BY_LABEL, MODEL_KEYS_BY_LABEL, display_label
 from utils.model import *
@@ -603,19 +606,38 @@ def mc_dropout_trajectory_band(model_obj, input_tensor, mask_tensor, person_id, 
     return lower, upper, center
 
 
+with open("./utils/data_examples/figure_4c_shap.json") as _reference_file:
+    figure_4c_shap = json.load(_reference_file)
+
+
 def get_waterfall_base64(X_and_mask_eval,df_combined_with_mask_eval,index, order=None):
     with shap_lock:
-        np.random.seed(42)
-        shap_values_eval = explainer(X_and_mask_eval[index])
+        sample = X_and_mask_eval[index]
+        fingerprint = hashlib.sha256(np.asarray(sample, dtype="<f4").tobytes()).hexdigest()
+        baseline = float(explainer.expected_value)
+        if fingerprint == figure_4c_shap["input_sha256"]:
+            # Figure 4C used the cached cohort-wide sampling run. Reuse it only
+            # for its original input and when it explains the current model output.
+            published = np.asarray(figure_4c_shap["shap_values"])
+            risk = explainer.model.f(sample.reshape(1, -1))[0]
+            matches = np.isclose(figure_4c_shap["expected_value"] + published.sum(), risk, rtol=0, atol=2e-7)
+        else:
+            matches = False
+        if matches:
+            baseline = figure_4c_shap["expected_value"]
+            contributions = published
+        else:
+            np.random.seed(42)
+            contributions = explainer(sample).values
         shap_values_exp_eval = shap_v2.Explanation(
-            values=shap_values_eval.values * 100,
-            base_values=explainer.expected_value*100,
+            values=contributions * 100,
+            base_values=baseline*100,
             data=df_combined_with_mask_eval.iloc[index].to_numpy(),
             feature_names=shap_feature_labels
         )
 
         expl = shap_values_exp_eval
-        current_order = np.argsort(-np.abs(shap_values_eval.values))
+        current_order = np.argsort(-np.abs(contributions))
 
         fig = shap_v2.plots.waterfall_v2(expl, max_display=10, show=False,xlim=(-50,150), order=order)
         buf = io.BytesIO()
@@ -1311,7 +1333,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                 html.Div([
                                     dbc.Alert([
                                         html.I(className="fas fa-info-circle me-2 text-primary"),
-                                        "Check Observed to use a value. Clear it to treat the value as missing. Uploaded values, including imputed values, start checked."
+                                        "Observed marks a measured value. Baseline imputed values stay editable with Observed unchecked. Clear an imputed number to leave the input missing."
                                     ], color="light", className="py-2 px-3 border mb-2",
                                        style={"fontSize": "0.85rem", "borderRadius": "8px",
                                               "borderColor": "#bee2ff !important"}),
@@ -1662,6 +1684,11 @@ def predict(contents, n_load_example, filename):
 
     _err_status = dbc.Badge([html.I(className="fas fa-times-circle me-1"), "Data not uploaded"],
                             color="danger", className="mt-2 px-3 py-2 w-100 text-start")
+    try:
+        imputed, protocol = read_input_metadata(df)
+    except ValueError as error:
+        return dash.no_update, dash.no_update, _err_status, dbc.Alert(str(error), color='danger')
+
     if not df.columns.isin(model_columns).all():
         return dash.no_update, dash.no_update, _err_status, \
                dbc.Alert("Error: columns do not match the example data.", color="danger",
@@ -1677,11 +1704,11 @@ def predict(contents, n_load_example, filename):
                dbc.Alert("Error: columns are not in the correct order.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
 
-    mask = ~np.isnan(df)
-    #mask = np.load("./mask_miss.npy", allow_pickle=True)
-    #mask = pd.DataFrame(mask, columns=df.columns, dtype='float32')
-    df_scaled = (df - x_mean) / x_std
-    df_scaled = df_scaled.fillna(0)
+    try:
+        mask = observation_flags(df, imputed)
+    except ValueError as error:
+        return dash.no_update, dash.no_update, _err_status, dbc.Alert(str(error), color='danger')
+    df_scaled = scale_baselines(df, protocol, x_mean, x_std)
 
     mask_tensor = paddle.to_tensor(mask.to_numpy().astype('float32'))
 
@@ -1736,7 +1763,7 @@ def predict(contents, n_load_example, filename):
                               "color": "#6c757d", "marginBottom": "6px"}),
                 dash_table.DataTable(
                     id='x-table',
-                    data=df_features.to_dict('records'),
+                    data=df_features.round(2).to_dict('records'),
                     columns=[{'name': display_label(col), 'id': col} for col in df_features.columns],
                     page_action='none',
                     style_table={'height': 'auto', 'overflowX': 'auto',
@@ -1792,7 +1819,7 @@ def predict(contents, n_load_example, filename):
         ], color="info", className="py-2 px-3",
            style={"fontSize": "0.85rem", "borderRadius": "8px"}),
         html.Hr(style={"borderColor": "#dee2e6"})
-    ]), {'analysis_id': uuid4().hex, 'df_features': df.to_dict('records'), 'pred_df': pred_df.to_dict('records'), 'scaled_df': df_scaled.to_dict('records'), 'mask': mask.values.tolist(), 'coefficients': coefficients_np}, \
+    ]), {'analysis_id': uuid4().hex, 'manuscript_preprocessing': protocol.tolist(), 'df_features': df.to_dict('records'), 'pred_df': pred_df.to_dict('records'), 'scaled_df': df_scaled.to_dict('records'), 'mask': mask.values.tolist(), 'coefficients': coefficients_np}, \
         dbc.Badge([html.I(className="fas fa-check-circle me-1"), "Patients data uploaded"],
                   color="success", className="mt-2 px-3 py-2 w-100 text-start"), \
         dbc.Badge([html.I(className="fas fa-check-circle me-1"), f"{filename} uploaded"],
@@ -2273,10 +2300,8 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
         except Exception:
             current_mortality = None
 
-    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
-    mask = ~np.isnan(df_raw_feature)
-    df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
-    df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
+    df_raw_feature, df_raw_feature_scaled, mask = edited_inputs(
+        edits, memory_current, index, model_columns, x_mean, x_std)
     df_raw_feature_scaled_with_mask = np.concatenate((df_raw_feature_scaled.values, mask), axis=1)
     mask_tensor = paddle.to_tensor(mask.to_numpy().astype('float32'))
     input_tensor = paddle.to_tensor(df_raw_feature_scaled.values.astype('float32'))
@@ -2553,10 +2578,8 @@ def update_plot_trajectory(edits, alpha_value, memory, index, window_width, inte
     coefficients_data = memory['coefficients']
     coeffcients = [paddle.to_tensor(np.array(c), dtype='float32') for c in coefficients_data]
 
-    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
-    mask_upd = ~np.isnan(df_raw_feature)
-    df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
-    df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
+    _, df_raw_feature_scaled, mask_upd = edited_inputs(
+        edits, memory, index, model_columns, x_mean, x_std)
     upd_input = paddle.to_tensor(df_raw_feature_scaled.values.astype('float32'))
     upd_mask = paddle.to_tensor(mask_upd.to_numpy().astype('float32'))
     _, updated_coefficients_raw = model.predict(upd_input, upd_mask)
@@ -2621,10 +2644,8 @@ def update_shap(edits, memory, index, current_order, original_row):
     if not memory or not edits or edits['patient_index'] != index:
         raise dash.exceptions.PreventUpdate
 
-    df_raw_feature = pd.DataFrame([edits['values']], columns=model_columns, dtype=float)
-    df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
-    df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
-    mask = ~np.isnan(df_raw_feature)
+    df_raw_feature, df_raw_feature_scaled, mask = edited_inputs(
+        edits, memory, index, model_columns, x_mean, x_std)
     X_and_mask_eval = np.concatenate((df_raw_feature_scaled.values, mask), axis=1)
     df_raw_mask = pd.DataFrame(mask, dtype='float32')
     combined = pd.concat([df_raw_feature, df_raw_mask], axis=1)
@@ -2635,16 +2656,17 @@ def update_shap(edits, memory, index, current_order, original_row):
     # ── Build change summary ─────────────────────────────────────────────────
     change_items = []
     if original_row:
-        for col in model_columns:
+        for col, was_observed in zip(model_columns, memory['mask'][index]):
             before = original_row[col]
             after = edits['values'][col]
-            if before == after or (pd.isna(before) and pd.isna(after)):
+            is_observed = bool(mask.iloc[0][col])
+            if bool(was_observed) == is_observed and (before == after or (pd.isna(before) and pd.isna(after))):
                 continue
             change_items.append(html.Tr([
                 html.Td(field_name(col), className="px-2 py-1 fw-semibold"),
-                html.Td(format_edit_value(col, before), className="px-2 py-1 text-danger text-decoration-line-through"),
+                html.Td(format_edit_value(col, before, was_observed), className="px-2 py-1 text-danger text-decoration-line-through"),
                 html.Td("→", className="px-1 text-muted"),
-                html.Td(format_edit_value(col, after), className="px-2 py-1 text-primary fw-semibold"),
+                html.Td(format_edit_value(col, after, is_observed), className="px-2 py-1 text-primary fw-semibold"),
             ]))
 
     change_summary = html.Div()
@@ -2780,9 +2802,10 @@ def toggle_updated_loading_blocks(applied_edits, active_cell):
 
 
 app.clientside_callback(
-    "function(checked) { return !checked; }",
+    "function(checked, imputed) { return !checked && !imputed; }",
     Output({"type": "edit-value", "feature": MATCH}, "disabled"),
     Input({"type": "edit-observed", "feature": MATCH}, "value"),
+    State({"type": "edit-feature-row", "feature": MATCH}, "data-imputed"),
 )
 
 app.clientside_callback(
@@ -2822,10 +2845,11 @@ def edit_submission_error(error):
     State({"type": "edit-value", "feature": ALL}, "value"),
     State({"type": "edit-observed", "feature": ALL}, "value"),
     State("current-patient-index", "data"),
+    State("memory-predictions", "data"),
     on_error=edit_submission_error,
     prevent_initial_call=True,
 )
-def apply_feature_edits(n_clicks, active_cell, values, observed, index):
+def apply_feature_edits(n_clicks, active_cell, values, observed, index, memory):
     if dash.ctx.triggered_id == "x-table":
         return dash.no_update, "", dash.no_update
     if not n_clicks or not active_cell:
@@ -2837,10 +2861,13 @@ def apply_feature_edits(n_clicks, active_cell, values, observed, index):
     value_map = {field["id"]["feature"]: value for field, value in zip(value_fields, values)}
     observed_map = {field["id"]["feature"]: flag for field, flag in zip(observed_fields, observed)}
     try:
-        edits = collect_feature_edits(value_map, observed_map)
+        initial_values = memory["df_features"][index]
+        imputed_fields = {key for key, flag in zip(model_columns, memory["mask"][index])
+                          if not flag and pd.notna(initial_values[key])}
+        edits = collect_feature_edits(value_map, observed_map, imputed_fields)
     except ValueError as error:
         return dash.no_update, str(error), {"revision": n_clicks}
-    return {"patient_index": index, "values": edits, "revision": n_clicks}, "", dash.no_update
+    return {"patient_index": index, "values": edits, "observed": observed_map, "revision": n_clicks}, "", dash.no_update
 
 
 @app.callback(
