@@ -253,7 +253,7 @@ def waterfall_v2(shap_values, max_display=10, show=True, xlim=None,order=None):
     # draw the y-ticks twice, once in gray and then again with just the feature names in black
     # The 1e-8 is so matplotlib 3.3 doesn't try and collapse the ticks
     ytick_pos = list(range(num_features)) + list(np.arange(num_features)+1e-8)
-    plt.yticks(ytick_pos, yticklabels[:-1] + [l.split('=')[-1] for l in yticklabels[:-1]], fontsize=13)
+    plt.yticks(ytick_pos, yticklabels[:-1] + [label.split('=', 1)[-1] for label in yticklabels[:-1]], fontsize=13)
 
     # put horizontal lines for each feature row
     for i in range(num_features):

@@ -13,6 +13,7 @@ import base64
 import time
 import dill
 import matplotlib.pyplot as plt
+from utils.feature_labels import CALIBRATION_KEYS_BY_LABEL, MODEL_KEYS_BY_LABEL, display_label
 from utils.model import *
 import shap_v2
 
@@ -75,9 +76,11 @@ model_copy.eval()
 x_mean = np.load("./utils/data_info/x_mean.npy")
 x_std = np.load("./utils/data_info/x_std.npy")
 feature_name = np.load("./utils/data_info/feature_name.npy", allow_pickle=True)
+model_columns = pd.Index(feature_name[:input_dims["x_dim"]])
+shap_feature_labels = [display_label(key) for key in feature_name]
 example_csv_path = "./utils/data_examples/example_scd_data.csv"
 X_example = pd.read_csv(example_csv_path)
-calibration_example = pd.read_csv("./utils/data_examples/example_scd_for_calibration.csv")
+calibration_csv_path = "./utils/data_examples/example_scd_for_calibration.csv"
 batch_basis_eval = np.load("./utils/data_info/batch_basis_eval.npy")
 mean_list = np.load("./utils/data_info/mean_long.npy")
 std_list = np.load("./utils/data_info/std_long.npy")
@@ -712,13 +715,12 @@ def get_waterfall_base64(X_and_mask_eval,df_combined_with_mask_eval,index, order
     np.random.seed(42)
     shap_values_eval = explainer(X_and_mask_eval[index])
     shap_values_exp_eval = shap_v2.Explanation(
-        values=shap_values_eval*100,
+        values=shap_values_eval.values * 100,
         base_values=explainer.expected_value*100,
-        data=df_combined_with_mask_eval.iloc[index],
-        feature_names=feature_name
+        data=df_combined_with_mask_eval.iloc[index].to_numpy(),
+        feature_names=shap_feature_labels
     )
 
-    shap_values_exp_eval.data = df_combined_with_mask_eval.loc[index]
     expl = shap_values_exp_eval
     current_order = np.argsort(-np.abs(shap_values_eval.values))
 
@@ -1491,11 +1493,7 @@ def download_example(n_clicks):
 )
 def download_calibration_example(n_clicks):
 
-    return dcc.send_data_frame(
-        calibration_example.to_csv,
-        "example_scd_calibration_data.csv",
-        index=False
-    )
+    return dcc.send_file(calibration_csv_path, filename="example_scd_calibration_data.csv")
 
 @app.callback(
     Output('memory-calibration', 'data'),
@@ -1512,7 +1510,7 @@ def preprocess_calibration(contents, filename):
 
     content_type, content_string = contents.split(',')
     decoded = base64.b64decode(content_string)
-    df_calibration = pd.read_csv(io.StringIO(decoded.decode('utf-8')))
+    df_calibration = pd.read_csv(io.StringIO(decoded.decode('utf-8'))).rename(columns=CALIBRATION_KEYS_BY_LABEL)
     
     _calib_err_status = dbc.Badge(
         [html.I(className="fas fa-times-circle me-1"), "Prediction interval not applied"],
@@ -1525,20 +1523,18 @@ def preprocess_calibration(contents, filename):
                 _calib_err_status)
 
     if 'Event_status' not in df_calibration.columns or 'Event_time' not in df_calibration.columns:
-        return _calib_err("Error: Calibration data must contain 'Event_status' and 'Event_time' columns.")
+        return _calib_err("Please include follow-up time (days) and death during follow-up in the calibration CSV.")
 
     max_event_time = df_calibration['Event_time'].max()
     if max_event_time < 16:
-        return _calib_err("Error: 'Event_time' must be provided in units of days.")
+        return _calib_err("Please provide follow-up time in days.")
 
     df_calibration_no_outcome = df_calibration.drop(columns=['Event_status','Event_time'], errors='ignore')
     
-    calibration_example_no_outcome = calibration_example.drop(columns=['Event_status','Event_time'], errors='ignore')
-    calibration_example_columns = calibration_example_no_outcome.columns.tolist()
-    if not all(col in calibration_example_columns for col in df_calibration_no_outcome.columns):
+    if not df_calibration_no_outcome.columns.isin(model_columns).all():
         return _calib_err("Error: Calibration data columns do not match the example data.")
-    if not all(df_calibration_no_outcome.columns[i] == calibration_example_no_outcome.columns[i] for i in range(len(df_calibration_no_outcome.columns))):
-        return _calib_err("Error: Calibration data columns are not in the correct order.")
+    if not df_calibration_no_outcome.columns.equals(model_columns):
+        return _calib_err("Please provide all 68 calibration features in the order shown in the example.")
 
     mask = ~np.isnan(df_calibration_no_outcome)
     #mask = np.load("./mask_miss.npy", allow_pickle=True)
@@ -1728,11 +1724,11 @@ def predict(contents, n_load_example, filename):
         decoded = base64.b64decode(content_string)
         df = pd.read_csv(io.StringIO(decoded.decode('utf-8')))
     patient_ids = df.pop('Patient ID') if 'Patient ID' in df else range(1, len(df) + 1)
-    expected_columns = X_example.columns.drop('Patient ID')
+    df = df.rename(columns=MODEL_KEYS_BY_LABEL)
 
     _err_status = dbc.Badge([html.I(className="fas fa-times-circle me-1"), "Data not uploaded"],
                             color="danger", className="mt-2 px-3 py-2 w-100 text-start")
-    if not df.columns.isin(expected_columns).all():
+    if not df.columns.isin(model_columns).all():
         return dash.no_update, dash.no_update, _err_status, \
                dbc.Alert("Error: columns do not match the example data.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
@@ -1742,7 +1738,7 @@ def predict(contents, n_load_example, filename):
                dbc.Alert("Please ensure the CSV contains exactly 68 numeric features.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
 
-    if not df.columns.equals(expected_columns):
+    if not df.columns.equals(model_columns):
         return dash.no_update, dash.no_update, _err_status, \
                dbc.Alert("Error: columns are not in the correct order.", color="danger",
                          className="py-2 px-3 mt-1", style={"fontSize": "0.83rem", "borderRadius": "6px"})
@@ -1807,7 +1803,7 @@ def predict(contents, n_load_example, filename):
                 dash_table.DataTable(
                     id='x-table',
                     data=df_features.to_dict('records'),
-                    columns=[{'name': col, 'id': col} for col in df_features.columns],
+                    columns=[{'name': display_label(col), 'id': col} for col in df_features.columns],
                     page_action='none',
                     style_table={'height': 'auto', 'overflowX': 'auto',
                                  'borderRadius': '8px',
@@ -2002,7 +1998,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
         Event_time_calibration = np.asarray(memory_calibration['Event_time_calibration']).reshape(-1).astype(np.int64)
 
         Event_status_calibration = np.asarray(memory_calibration['Event_status_calibration']).reshape(-1).astype(np.int64)
-        df_scaled = pd.DataFrame(memory['scaled_df'])
+        df_scaled = pd.DataFrame(memory['scaled_df'], columns=model_columns)
         mask = pd.DataFrame(memory['mask'],dtype='float32')
         X_and_mask_eval = np.concatenate((df_scaled.values, mask.values), axis=1)
 
@@ -2038,7 +2034,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
         ])
 
     elif plot_mc:
-        df_scaled = pd.DataFrame(memory['scaled_df'])
+        df_scaled = pd.DataFrame(memory['scaled_df'], columns=model_columns)
         mask_df = pd.DataFrame(memory['mask'], dtype='float32')
         # Only compute simultaneous uncertainty band for the selected patient
         single_input = paddle.to_tensor(df_scaled.values[i:i+1].astype('float32'))
@@ -2144,7 +2140,7 @@ def plot_trajectory(active_cell, alpha_value, memory, window_width, interval_met
     alpha_value = 0.05 if alpha_value is None else float(alpha_value)
     alpha_value = float(np.clip(alpha_value, 0.01, 0.5))
     if (interval_method or 'mc') == 'mc':
-        df_scaled = pd.DataFrame(memory['scaled_df'])
+        df_scaled = pd.DataFrame(memory['scaled_df'], columns=model_columns)
         mask_df = pd.DataFrame(memory['mask'], dtype='float32')
         single_input = paddle.to_tensor(df_scaled.values[i:i+1].astype('float32'))
         single_mask = paddle.to_tensor(mask_df.values[i:i+1].astype('float32'))
@@ -2184,11 +2180,11 @@ def show_shap(active_cell, memory):
         raise dash.exceptions.PreventUpdate
 
     i = active_cell['row']
-    df_scaled = pd.DataFrame(memory['scaled_df'])
+    df_scaled = pd.DataFrame(memory['scaled_df'], columns=model_columns)
     mask = pd.DataFrame(memory['mask'],dtype='float32')
     X_and_mask_eval = np.concatenate((df_scaled.values, mask.values), axis=1)
 
-    df_display = pd.DataFrame(memory['df_features'])
+    df_display = pd.DataFrame(memory['df_features'], columns=model_columns)
 
     df_combined = pd.concat([df_display, mask], axis=1)
     df_combined.columns = feature_name
@@ -2203,7 +2199,7 @@ def show_shap(active_cell, memory):
     }
     table = dash_table.DataTable(
         id='editable-table',
-        columns=[{'name': k, 'id': k, 'editable': True} for k in row_data],
+        columns=[{'name': display_label(k), 'id': k, 'editable': True} for k in row_data],
         data=[row_data],
         style_table={'overflowX': 'auto', 'borderRadius': '8px',
                      'boxShadow': '0 1px 6px rgba(0,0,0,.08)'},
@@ -2358,7 +2354,7 @@ def update_mortality(n_clicks, alpha_value, memory_calibration, edited_data, ind
 
     df_raw = pd.DataFrame(edited_data)
     df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.iloc[:, :68]  
+    df_raw_feature = df_raw.loc[:, model_columns]
     mask = ~np.isnan(df_raw_feature)
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
@@ -2645,7 +2641,7 @@ def update_plot_trajectory(n_clicks, alpha_value, memory, index, window_width, i
 
     df_raw = pd.DataFrame(edited_data)
     df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.iloc[:, :68]
+    df_raw_feature = df_raw.loc[:, model_columns]
     mask_upd = ~np.isnan(df_raw_feature)
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
@@ -2660,7 +2656,7 @@ def update_plot_trajectory(n_clicks, alpha_value, memory, index, window_width, i
     alpha_value = float(np.clip(alpha_value, 0.01, 0.5))
 
     if (interval_method or 'mc') == 'mc':
-        df_scaled = pd.DataFrame(memory['scaled_df'])
+        df_scaled = pd.DataFrame(memory['scaled_df'], columns=model_columns)
         mask_df = pd.DataFrame(memory['mask'], dtype='float32')
         orig_input = paddle.to_tensor(df_scaled.values[index:index+1].astype('float32'))
         orig_mask = paddle.to_tensor(mask_df.values[index:index+1].astype('float32'))
@@ -2714,7 +2710,7 @@ def update_shap(n_clicks, edited_data, memory, index, current_order, original_ro
 
     df_raw = pd.DataFrame(edited_data)
     df_raw = df_raw.apply(pd.to_numeric, errors='coerce')
-    df_raw_feature = df_raw.iloc[:, :68]
+    df_raw_feature = df_raw.loc[:, model_columns]
     df_raw_feature_scaled = (df_raw_feature - x_mean) / x_std
     df_raw_feature_scaled = df_raw_feature_scaled.fillna(0)
     mask = ~np.isnan(df_raw_feature)
@@ -2740,7 +2736,7 @@ def update_shap(n_clicks, edited_data, memory, index, current_order, original_ro
                 if orig_f is not None and new_f is not None and abs(orig_f - new_f) > 1e-9:
                     change_items.append(
                         html.Tr([
-                            html.Td(col,            style={"padding": "4px 10px",
+                            html.Td(display_label(col), style={"padding": "4px 10px",
                                                            "fontWeight": "500"}),
                             html.Td(f"{orig_f:.4g}", style={"padding": "4px 10px",
                                                              "color": "#C8102E",
@@ -2890,12 +2886,13 @@ def search_feature_columns(search, clear_clicks, row_data):
     from dash import ctx
     if not row_data:
         raise dash.exceptions.PreventUpdate
-    all_cols = [{'name': k, 'id': k, 'editable': True} for k in row_data]
+    all_cols = [{'name': display_label(k), 'id': k, 'editable': True} for k in row_data]
     if ctx.triggered_id == 'feature-search-clear':
         return all_cols, ""
     if not search or not search.strip():
         return all_cols, dash.no_update
-    filtered = [c for c in all_cols if search.strip().lower() in c['name'].lower()]
+    query = search.strip().casefold()
+    filtered = [c for c in all_cols if query in c['name'].casefold() or query in c['id'].casefold()]
     return (filtered if filtered else all_cols), dash.no_update
 
 

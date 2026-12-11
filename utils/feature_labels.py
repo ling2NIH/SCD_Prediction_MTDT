@@ -1,0 +1,87 @@
+"""Clinical labels in the units and categorical encoding used by the saved model."""
+
+FEATURE_LABELS = {
+    "Age": "Age (years)",
+    "Body.Height": "Height (in)",
+    "Body.Weight": "Weight (lb)",
+    "Body.Surface.Area": "Body surface area (m²)",
+    "Heart.Rate": "Heart rate (beats/min)",
+    "SBP": "Systolic blood pressure (mmHg)",
+    "DBP": "Diastolic blood pressure (mmHg)",
+    "IVS.Diastolic.Thickness": "Interventricular septal thickness in diastole (mm)",
+    "LVPW.Diastolic.Thickness": "LV posterior wall thickness in diastole (mm)",
+    "LV.Diastolic.Diam..merged.": "LV end-diastolic diameter (mm)",
+    "LV.Systolic.Diam..merged.": "LV end-systolic diameter (mm)",
+    "IVC.Diamenter.Expiration": "Inferior vena cava diameter at expiration (mm)",
+    "Aortic.Root.Diameter": "Aortic root diameter (mm)",
+    "Ascending.Aorta.Diameter": "Ascending aorta diameter (mm)",
+    "LA.Systolic.Diameter.LX": "Left atrial systolic diameter in long-axis view (mm)",
+    "LA.Volume": "Left atrial volume (mL)",
+    "LAV.BSA": "Left atrial volume index (mL/m²)",
+    "LA.Systolic.Area.4C": "Left atrial systolic area in four-chamber view (cm²)",
+    "RA.Area": "Right atrial area (cm²)",
+    "Combined.EF": "LV ejection fraction (%)",
+    "LVEDV": "LV end-diastolic volume (mL)",
+    "LVESV": "LV end-systolic volume (mL)",
+    "LVEDV.BSA": "LV end-diastolic volume index (mL/m²)",
+    "LVESV.BSA": "LV end-systolic volume index (mL/m²)",
+    "LVOT.Peak.Velocity": "LV outflow tract peak velocity (m/s)",
+    "AV.Peak.Velocity": "Aortic valve peak velocity (m/s)",
+    "AV.Peak.Gradient": "Aortic valve peak pressure gradient (mmHg)",
+    "Mitral.E.to.A.Ratio": "Mitral E/A ratio (unitless)",
+    "Mitral.E.velocity": "Mitral E-wave velocity (cm/s)",
+    "Septal.e..vel": "Septal e′ velocity (cm/s)",
+    "Lateral.e..vel": "Lateral e′ velocity (cm/s)",
+    "Septal.E.e.": "Septal E/e′ ratio (unitless)",
+    "Lat.E.e.": "Lateral E/e′ ratio (unitless)",
+    "TR.Peak.Velocity": "Tricuspid regurgitation peak velocity (m/s)",
+    "Estimated.RVSP": "Estimated RV systolic pressure (mmHg)",
+    "LV.mass..g.": "LV mass (g)",
+    "LV.mass.index..g.m2.": "LV mass index (g/m²)",
+    "Stroke.Volume..ml.": "Stroke volume (mL)",
+    "Cardiac.Output..L.min.": "Cardiac output (L/min)",
+    "Sodium..Blood.": "Sodium (mmol/L)",
+    "Potassium..Blood.": "Potassium (mmol/L)",
+    "Chloride..Blood.": "Chloride (mmol/L)",
+    "CO2.Total..Blood.": "Total carbon dioxide (mmol/L)",
+    "Creatinine..Blood.": "Creatinine (mg/dL)",
+    "Calculated.eGFR": "Estimated glomerular filtration rate (mL/min/1.73 m²)",
+    "Glucose..Blood.": "Glucose (mg/dL)",
+    "BUN..Blood.": "Blood urea nitrogen (mg/dL)",
+    "Alkaline.Phosphatase..Blood.": "Alkaline phosphatase (U/L)",
+    "ALT..Blood.": "Alanine aminotransferase (U/L)",
+    "AST..Blood.": "Aspartate aminotransferase (U/L)",
+    "Bilirubin.Total..Blood.": "Total bilirubin (mg/dL)",
+    "Bilirubin.Direct..Blood.": "Direct bilirubin (mg/dL)",
+    "Lactate.Dehydrogenase..LDH...Blood.": "Lactate dehydrogenase (U/L)",
+    "Pro.Brain.Natriuretic.Peptide..Blood.": "NT-proBNP (pg/mL)",
+    "Final.hs.CRP..mg.L.": "High-sensitivity C-reactive protein (mg/L)",
+    "WBC..Blood.": "White blood cell count (×10⁹/L)",
+    "Hemoglobin..Blood.": "Hemoglobin (g/dL)",
+    "Hematocrit..Blood.": "Hematocrit (%)",
+    "MCV..Blood.": "Mean corpuscular volume (fL)",
+    "RDW..Blood.": "Red cell distribution width (%)",
+    "Platelet.Count..Blood.": "Platelet count (×10⁹/L)",
+    "Reticulocyte....Blood.": "Reticulocytes (%)",
+    "Hemoglobin.Fetal..Blood.": "Fetal hemoglobin (%)",
+    "RA.Pressure..Entered.Value": "Estimated right atrial pressure (mmHg)",
+    "BMI": "Body mass index (kg/m²)",
+    "Male": "Sex (0 = female, 1 = male)",
+    "Genotype": "Sickle cell genotype (0 = HbSS or HbSβ⁰, 1 = HbSC, 2 = HbSβ⁺)",
+    "Ethnic_group": "Hispanic or Latino ethnicity (0 = no, 1 = yes)",
+}
+
+MODEL_KEYS_BY_LABEL = {label: key for key, label in FEATURE_LABELS.items()}
+CALIBRATION_KEYS_BY_LABEL = {
+    **MODEL_KEYS_BY_LABEL,
+    "Follow-up time (days)": "Event_time",
+    "Death during follow-up (0 = censored, 1 = death)": "Event_status",
+}
+
+
+def display_label(key):
+    if key.endswith("_missing"):
+        # The model receives 1 when the uploaded value is present, including imputed values.
+        name = FEATURE_LABELS[key[:-len("_missing")]].split(" (", 1)[0]
+        return f"{name} supplied (0 = no, 1 = yes)"
+    return FEATURE_LABELS.get(key, key)
