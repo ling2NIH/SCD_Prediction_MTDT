@@ -1,5 +1,5 @@
 import dash
-from dash import ALL, MATCH, html, dcc, dash_table, Input, Output, State
+from dash import ClientsideFunction, ALL, MATCH, html, dcc, dash_table, Input, Output, State
 import dash_bootstrap_components as dbc
 import pandas as pd
 import numpy as np
@@ -12,10 +12,15 @@ import io
 import base64
 import time
 import dill
+from copy import deepcopy
+from uuid import uuid4
+from threading import Lock
+import logging
 import matplotlib.pyplot as plt
 from utils.feature_editor import build_feature_editor, collect_feature_edits, field_name, format_edit_value
 from utils.feature_labels import CALIBRATION_KEYS_BY_LABEL, MODEL_KEYS_BY_LABEL, display_label
 from utils.model import *
+from utils.mc_sampling import dropout_draws
 import shap_v2
 
 ########################## Load model and required files ###########################
@@ -70,9 +75,9 @@ model = ModelDeepHit_Multitask(input_dims, network_settings, outcome_configs  , 
 model.set_state_dict(paddle.load("./utils/saved_models/model_multitask_deephit_v2.14_0.9829.pdparams"))
 model.eval()
 
-model_copy = ModelDeepHit_Multitask(input_dims, network_settings, outcome_configs  , autoencoder)
-model_copy.set_state_dict(paddle.load("./utils/saved_models/model_multitask_deephit_v2.14_0.9829.pdparams"))
-model_copy.eval()
+# MC dropout changes layer modes. Keep it separate from point predictions and SHAP.
+model_copy = deepcopy(model)
+
 
 x_mean = np.load("./utils/data_info/x_mean.npy")
 x_std = np.load("./utils/data_info/x_std.npy")
@@ -88,7 +93,7 @@ std_list = np.load("./utils/data_info/std_long.npy")
 long_names = np.load("./utils/data_info/long_names.npy", allow_pickle=True)
 with open("./utils/saved_explainers/explainer_v2.14.2.dill","rb") as f:
     explainer = dill.load(f)
-explainer.model.f.__globals__['model'] = model
+
 
 # Global simultaneous uncertainty band progress tracking
 mc_progress = {'current': 0, 'total': 0, 'running': False, 'eta': '', 'label': '', 'trigger_ts': 0.0}
@@ -235,7 +240,7 @@ def create_trajectory_plot(
     alpha=0.05,
     patient_label=None,
 ):
-    batch_basis_eval_tensor = paddle.to_tensor(batch_basis_eval, dtype='float32')
+    patient_basis = paddle.to_tensor(batch_basis_eval[person_id], dtype='float32')
     pred_time = np.linspace(0, 3, 100)
     num_variables = 12
     num_cols = 3
@@ -263,10 +268,9 @@ def create_trajectory_plot(
         row = var_idx // num_cols + 1
         col = var_idx % num_cols + 1
 
-        basis_tensor_var = batch_basis_eval_tensor[:, var_idx, :, :]
         coeffs_var = coeffcients[var_idx]
 
-        basis_tensor_person = basis_tensor_var[person_id]
+        basis_tensor_person = patient_basis[var_idx]
         coeffs_person = coeffs_var[person_id].unsqueeze(0)
 
         curve = paddle.matmul(coeffs_person, basis_tensor_person).squeeze(0).numpy()
@@ -385,49 +389,35 @@ class PaddleWrapper:
         self.horizon = horizon
         
 
+    def event_probabilities(self, X):
+        features = paddle.to_tensor(X[:, :68], dtype='float32')
+        mask = paddle.to_tensor(X[:, 68:], dtype='float32')
+        return self.model_original.predict_mortality(features, mask)[:, 0, :].numpy()
+
     def predict(self, X):
-        X_feature = X[:, :68]
-        mask = X[:, 68:]
-        X_tensor = paddle.to_tensor(X_feature, dtype='float32')
-        mask_tensor = paddle.to_tensor(mask, dtype='float32')
+        return self.event_probabilities(X)[:, :self.horizon].sum(axis=1)
 
-        survival_pred,_ = self.model_original.predict(X_tensor, mask_tensor)
-        survival_pred = survival_pred[:, 0, :]
-        survival_pred = survival_pred.numpy()
 
-        return np.sum(survival_pred[:, 0:self.horizon], axis=1)
+# The serialized SHAP explainer targets five-year mortality only.
+explainer.model.f = PaddleWrapper(model, horizon=5).predict
+shap_lock = Lock()
 
-def paddle_manual_conformal_interval(paddle_model, X_calib, y_calib, X_test, alpha=0.1,horizon=5):
-    model_wraped = PaddleWrapper(paddle_model,horizon=horizon)
-
-    alpha = 0.05 if alpha is None else float(alpha)
-    alpha = float(np.clip(alpha, 1e-6, 0.999))
-    X_calib = np.asarray(X_calib, dtype=np.float32)
-    y_calib = np.asarray(y_calib, dtype=np.float32).reshape(-1)
-    X_test = np.asarray(X_test, dtype=np.float32)
-
-    y_pred_calib = model_wraped.predict(X_calib)
-
-    residuals = np.abs(y_calib - y_pred_calib.reshape(-1)) 
-    n = len(y_calib)
-    if n == 0:
+def _conformal_interval(y_calib, y_pred_calib, y_pred_test, alpha):
+    alpha = np.clip(0.05 if alpha is None else float(alpha), 1e-6, 0.999)
+    residuals = np.abs(np.asarray(y_calib, dtype=np.float32).reshape(-1) - y_pred_calib)
+    n = len(residuals)
+    if not n:
         raise ValueError("Calibration set is empty after filtering.")
-    # Practical quantile to avoid saturation to max residual when n is small.
-    k = int(np.ceil((1 - alpha) * (n + 1)))
-    k = min(max(k, 1), n)
-    tau = (k - 0.5) / n
-    tau = float(np.clip(tau, 0.0, 1.0))
-    q = np.quantile(residuals, tau, method='linear')
-    #q = np.quantile(residuals, 1 - alpha)
-    
-    y_pred_test = model_wraped.predict(X_test)
+    k = np.clip(np.ceil((1 - alpha) * (n + 1)), 1, n)
+    q = np.quantile(residuals, (k - 0.5) / n, method="linear")
+    intervals = np.column_stack((np.clip(y_pred_test - q, 0, 1), np.clip(y_pred_test + q, 0, 1)))
+    return y_pred_test, intervals, residuals
 
-    lower_bound = np.clip(y_pred_test - q, 0, 1)
-    upper_bound = np.clip(y_pred_test + q, 0, 1)
-    #lower_bound = y_pred_test - q
-    #upper_bound = y_pred_test + q
-    intervals = np.vstack([lower_bound, upper_bound]).T
-    return y_pred_test, intervals,residuals
+
+def paddle_manual_conformal_interval(paddle_model, X_calib, y_calib, X_test, alpha=0.1, horizon=5):
+    wrapper = PaddleWrapper(paddle_model, horizon)
+    return _conformal_interval(y_calib, wrapper.predict(np.asarray(X_calib, dtype=np.float32)),
+                               wrapper.predict(np.asarray(X_test, dtype=np.float32)), alpha)
 
 
 def _pava_non_decreasing(values):
@@ -474,38 +464,20 @@ def conformal_mortality_prediction(
     lower_bounds = []
     upper_bounds = []
 
-    for i in range(max_horizon):
-        censored_mask = (E_train == 0)
-        uncensored_mask = (E_train == 1)
-        censored_alive_mask = censored_mask & (T_train >= i + 1)
-        available_mask = (uncensored_mask | censored_alive_mask)
-
-        X_and_mask_available = X_and_mask[available_mask]
-        
-
-        y_label = np.zeros(len(E_train), dtype=np.float32)
-        for j in range(len(E_train)):
-            if E_train[j] == 1 and T_train[j] <= i + 1:
-                y_label[j] = 1
-            elif E_train[j] == 1 and T_train[j] > i + 1:
-                y_label[j] = 0
-            elif E_train[j] == 0 and T_train[j] >= i + 1:
-                y_label[j] = 0
-
-        y_label_available = y_label[available_mask]
-
-        y_pred_test, intervals, residuals = paddle_manual_conformal_interval(
-            model_original, X_and_mask_available, y_label_available,
-            X_and_mask_test, alpha=alpha, horizon=i + 1
+    predictor = PaddleWrapper(model_original)
+    calibration_probs = predictor.event_probabilities(X_and_mask)
+    patient_probs = predictor.event_probabilities(X_and_mask_test)
+    for year in range(1, max_horizon + 1):
+        available = (E_train == 1) | ((E_train == 0) & (T_train >= year))
+        outcome = (E_train[available] == 1) & (T_train[available] <= year)
+        predictions, intervals, _ = _conformal_interval(
+            outcome, calibration_probs[available, :year].sum(axis=1),
+            patient_probs[:, :year].sum(axis=1), alpha,
         )
-
-        years.append(i + 1)
-        predicted_mortality.append(y_pred_test[0])
+        years.append(year)
+        predicted_mortality.append(predictions[0])
         lower_bounds.append(intervals[0, 0])
         upper_bounds.append(intervals[0, 1])
-
-        print(f'At year {i+1}, predicted mortality: {y_pred_test[0]:.4f}, '
-              f'interval: [{intervals[0, 0]:.4f}, {intervals[0, 1]:.4f}]')
 
     corrected_lower_bounds = _pava_non_decreasing(lower_bounds)
     corrected_upper_bounds = _pava_non_decreasing(upper_bounds)
@@ -535,6 +507,7 @@ def mc_dropout_predict(
     long_horizon_gamma=DEFAULT_LONG_HORIZON_GAMMA,
     long_horizon_start_year=DEFAULT_LONG_HORIZON_START_YEAR,
     n_risk_table=None,
+    cache_scope=None,
 ):
     """Run simultaneous uncertainty band sampling and construct log-log bands on CIF scale.
 
@@ -549,53 +522,10 @@ def mc_dropout_predict(
           7) Band on transformed scale: Y +/- c*se_tilde
         7) Back-transform: F = 1 - exp(-exp(Y))
 
-    Uses forward() directly instead of predict(), because predict() calls
-    self.eval() internally which disables dropout.
+    Mortality and trajectories share draws from the same dropout-enabled model.
     """
-    # Save random state, set fixed seed for reproducibility, then restore
-    np_state = np.random.get_state()
-    np.random.seed(42)
-    paddle.seed(42)
-    global mc_progress
-
-    # -- Temporarily lower every Dropout layer's p to mc_dropout_p ----------
-    dropout_layers = [m for m in model_obj.sublayers()
-                      if isinstance(m, paddle.nn.Dropout)]
-    original_p = [m.p for m in dropout_layers]
-    for m in dropout_layers:
-        m.p = mc_dropout_p
-
-    # Also patch the functional F.dropout call in forward() which uses self.keep_prob
-    original_keep_prob = model_obj.keep_prob
-    model_obj.keep_prob = mc_dropout_p
-    # -------------------------------------------------------------------------
-
-    model_obj.train()
-    predictions_list = []
-    mc_progress.update({'current': 0, 'total': n_samples, 'running': True, 'eta': '', 'label': label})
-    t_start = time.time()
-    for i in range(n_samples):
-        with paddle.no_grad():
-            preds, _ = model_obj.forward(input_tensor, mask_tensor)
-        preds = preds[:, 0, :].numpy()
-        mort = np.cumsum(preds, axis=1)
-        mort[:, -1] = 1
-        predictions_list.append(mort)
-        if (i + 1) % 10 == 0 or i == n_samples - 1:
-            elapsed = time.time() - t_start
-            rate = (i + 1) / elapsed if elapsed > 0 else 0
-            remaining = (n_samples - i - 1) / rate if rate > 0 else 0
-            mc_progress.update({'current': i + 1, 'eta': f'{remaining:.1f}s'})
-    model_obj.eval()
-    # -- Restore original dropout rates --------------------------------------
-    for m, p in zip(dropout_layers, original_p):
-        m.p = p
-    model_obj.keep_prob = original_keep_prob
-    # -------------------------------------------------------------------------
-    np.random.set_state(np_state)
-    mc_progress.update({'current': n_samples, 'running': False, 'eta': '', 'label': ''})
-
-    all_preds = np.stack(predictions_list, axis=0)  # (M, B, T)
+    all_preds, _ = dropout_draws(model_obj, input_tensor, mask_tensor, n_samples,
+                                 mc_dropout_p, cache_scope, mc_progress)
     mean = np.clip(np.mean(all_preds, axis=0), 0, 1)
 
     # Log-log transform g(F)=log(-log(1-F)) and inverse g^{-1}(Y)=1-exp(-exp(Y))
@@ -638,7 +568,7 @@ def mc_dropout_predict(
     return lower, upper, mean
 
 
-def mc_dropout_trajectory_band(model_obj, input_tensor, mask_tensor, person_id, n_samples=1000, alpha=0.05, mc_dropout_p=0.01, label='Trajectory'):
+def mc_dropout_trajectory_band(model_obj, input_tensor, mask_tensor, person_id, n_samples=1000, alpha=0.05, mc_dropout_p=0.01, label='Trajectory', cache_scope=None):
     """MC simultaneous band for trajectories using standardized sup-process.
 
     Constructs, for each variable independently:
@@ -647,55 +577,16 @@ def mc_dropout_trajectory_band(model_obj, input_tensor, mask_tensor, person_id, 
       c_{1-a}  = quantile(S, 1-a),
       band     = Y(t) ± c_{1-a} se_Y(t).
     """
-    global mc_progress
-    np_state = np.random.get_state()
-    np.random.seed(42)
-    paddle.seed(42)
-
-    dropout_layers = [m for m in model_obj.sublayers() if isinstance(m, paddle.nn.Dropout)]
-    original_p = [m.p for m in dropout_layers]
-    for m in dropout_layers:
-        m.p = mc_dropout_p
-    original_keep_prob = model_obj.keep_prob
-    model_obj.keep_prob = mc_dropout_p
-
-    batch_basis_eval_tensor = paddle.to_tensor(batch_basis_eval, dtype='float32')
-    num_variables = 12
     eps = 1e-6
     alpha = float(np.clip(alpha, 1e-6, 0.999))
-
-    curves_mc = []
-    mc_progress.update({'current': 0, 'total': n_samples, 'running': True, 'eta': '', 'label': label})
-    t_start = time.time()
-    model_obj.train()
-    for i in range(n_samples):
-        with paddle.no_grad():
-            _, coeffs_sample = model_obj.forward(input_tensor, mask_tensor)
-
-        one_sample_curves = np.zeros((num_variables, 100), dtype=np.float32)
-        for var_idx in range(num_variables):
-            basis_tensor_var = batch_basis_eval_tensor[:, var_idx, :, :]
-            basis_tensor_person = basis_tensor_var[person_id]
-            coeffs_person = coeffs_sample[var_idx][0].unsqueeze(0)
-            curve = paddle.matmul(coeffs_person, basis_tensor_person).squeeze(0).numpy()
-            curve = curve * std_list[var_idx] + mean_list[var_idx]
-            curve = np.clip(curve, 0, None)
-            one_sample_curves[var_idx] = curve.astype(np.float32)
-        curves_mc.append(one_sample_curves)
-        if (i + 1) % 5 == 0 or i == n_samples - 1:
-            elapsed = time.time() - t_start
-            rate = (i + 1) / elapsed if elapsed > 0 else 0
-            remaining = (n_samples - i - 1) / rate if rate > 0 else 0
-            mc_progress.update({'current': i + 1, 'eta': f'{remaining:.1f}s'})
-
-    model_obj.eval()
-    for m, p in zip(dropout_layers, original_p):
-        m.p = p
-    model_obj.keep_prob = original_keep_prob
-    np.random.set_state(np_state)
-    mc_progress.update({'current': n_samples, 'running': False, 'eta': '', 'label': ''})
-
-    curves_mc = np.stack(curves_mc, axis=0)  # (M, V, T)
+    _, coeff = dropout_draws(model_obj, input_tensor, mask_tensor, n_samples,
+                             mc_dropout_p, cache_scope, mc_progress)
+    # Project all draws together. Each of the 12 curves uses its original basis and units.
+    basis = batch_basis_eval[person_id, :12].astype(np.float32, copy=False)
+    curves = coeff[:, 0, :12, :].transpose(1, 0, 2) @ basis
+    curves *= std_list[:12, None, None].astype(np.float32)
+    curves += mean_list[:12, None, None].astype(np.float32)
+    curves_mc = np.ascontiguousarray(np.maximum(curves, 0).transpose(1, 0, 2))
     center = np.mean(curves_mc, axis=0)
     se = np.std(curves_mc, axis=0, ddof=1)
     se = np.maximum(se, eps)
@@ -713,26 +604,27 @@ def mc_dropout_trajectory_band(model_obj, input_tensor, mask_tensor, person_id, 
 
 
 def get_waterfall_base64(X_and_mask_eval,df_combined_with_mask_eval,index, order=None):
-    np.random.seed(42)
-    shap_values_eval = explainer(X_and_mask_eval[index])
-    shap_values_exp_eval = shap_v2.Explanation(
-        values=shap_values_eval.values * 100,
-        base_values=explainer.expected_value*100,
-        data=df_combined_with_mask_eval.iloc[index].to_numpy(),
-        feature_names=shap_feature_labels
-    )
+    with shap_lock:
+        np.random.seed(42)
+        shap_values_eval = explainer(X_and_mask_eval[index])
+        shap_values_exp_eval = shap_v2.Explanation(
+            values=shap_values_eval.values * 100,
+            base_values=explainer.expected_value*100,
+            data=df_combined_with_mask_eval.iloc[index].to_numpy(),
+            feature_names=shap_feature_labels
+        )
 
-    expl = shap_values_exp_eval
-    current_order = np.argsort(-np.abs(shap_values_eval.values))
+        expl = shap_values_exp_eval
+        current_order = np.argsort(-np.abs(shap_values_eval.values))
 
-    fig = shap_v2.plots.waterfall_v2(expl, max_display=10, show=False,xlim=(-50,150), order=order)
-    buf = io.BytesIO()
-    plt.gcf().set_size_inches(10,3)
-    plt.savefig(buf, format="png", bbox_inches="tight")
-    plt.close()
-    buf.seek(0)
-    encoded = base64.b64encode(buf.read()).decode()
-    return f"data:image/png;base64,{encoded}", current_order
+        fig = shap_v2.plots.waterfall_v2(expl, max_display=10, show=False,xlim=(-50,150), order=order)
+        buf = io.BytesIO()
+        plt.gcf().set_size_inches(10,3)
+        plt.savefig(buf, format="png", bbox_inches="tight")
+        plt.close()
+        buf.seek(0)
+        encoded = base64.b64encode(buf.read()).decode()
+        return f"data:image/png;base64,{encoded}", current_order
 
 #################################### Dash app #################################
 
@@ -775,6 +667,12 @@ app.index_string = """
             }
 
 
+      #update-toast.analysis-busy .toast-header::before {
+        content: ""; width: 1rem; height: 1rem; margin-right: .5rem; border: 2px solid #c7d8e7;
+        border-top-color: #0067b1; border-radius: 50%; animation: analysis-spin .8s linear infinite;
+      }
+      @keyframes analysis-spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) { #update-toast.analysis-busy .toast-header::before { animation: none; } }
       .feature-edit-scroll {
         container-type: inline-size;
         max-height: min(54vh, 540px); overflow-y: auto;
@@ -1001,8 +899,12 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
     dcc.Store(id='current-patient-index'),
     dcc.Store(id='edited-row'),
     dcc.Store(id='applied-edits'),
+    dcc.Store(id='update-request'),
+    dcc.Store(id='update-rejected'),
+    dcc.Store(id='mortality-update-done'),
+    dcc.Store(id='trajectory-update-done'),
+    dcc.Store(id='shap-update-done'),
     dcc.Store(id='current-order'),
-    dcc.Store(id='Current-coefficients'),
     dcc.Store(id='Current-mortality'),
     dcc.Store(id='Current-bounds'),
     dcc.Store(id='update-ran', data=False),
@@ -1286,7 +1188,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                      children=dcc.Loading(id='loading-mortality', type='dot',
                                                           custom_spinner=html.Div([
                                                               dbc.Spinner(size="sm", color="primary"),
-                                                              html.Span("Computing mortality curve... ETA ~15s", style={"color": "#0067B1", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                                              html.Span("Computing mortality curve…", style={"color": "#0067B1", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                                           ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                                           children=html.Div(id='mortality-plot'))),
                             html.Div(
@@ -1315,7 +1217,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                 children=dcc.Loading(id='loading-update_mortality', type='dot',
                                                      custom_spinner=html.Div([
                                                          dbc.Spinner(size="sm", color="danger"),
-                                                         html.Span("Updating mortality analysis... ETA ~15s", style={"color": "#C8102E", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                                         html.Span("Updating mortality analysis…", style={"color": "#C8102E", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                                      ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                                      children=html.Div(id='mortality-plot-updated'))
                             ),
@@ -1341,7 +1243,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                      children=dcc.Loading(id='loading-trajectory', type='dot',
                                                           custom_spinner=html.Div([
                                                               dbc.Spinner(size="sm", color="success"),
-                                                              html.Span("Generating risk factor trajectories... ETA ~15s", style={"color": "#155724", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                                              html.Span("Generating risk factor trajectories…", style={"color": "#155724", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                                           ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                                           children=html.Div(id='trajectory-plot'))),
                             html.Div(
@@ -1350,7 +1252,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                 children=dcc.Loading(id='loading-update_trajectory', type='dot',
                                                      custom_spinner=html.Div([
                                                          dbc.Spinner(size="sm", color="success"),
-                                                         html.Span("Updating risk factor trajectories... ETA ~15s", style={"color": "#155724", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                                         html.Span("Updating risk factor trajectories…", style={"color": "#155724", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                                      ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                                      children=html.Div(id='trajectory-plot-updated'))
                             ),
@@ -1368,7 +1270,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                             dcc.Loading(id='loading-shap', type='dot',
                                         custom_spinner=html.Div([
                                             dbc.Spinner(size="sm", color="warning"),
-                                            html.Span("Computing SHAP feature importance... ETA ~15s", style={"color": "#856404", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                            html.Span("Computing SHAP feature importance…", style={"color": "#856404", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                         ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                         children=html.Div(id='shap-plot')),
 
@@ -1379,7 +1281,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                 children=dcc.Loading(id='loading-update', type='dot',
                                                      custom_spinner=html.Div([
                                                          dbc.Spinner(size="sm", color="warning"),
-                                                         html.Span("Updating SHAP analysis... ETA ~15s", style={"color": "#856404", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
+                                                         html.Span("Updating SHAP analysis…", style={"color": "#856404", "fontWeight": "600", "fontSize": "0.9rem", "marginLeft": "8px"})
                                                      ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "padding": "20px"}),
                                                      children=html.Div(id='shap-plot-updated', className="mt-3"))
                             ),
@@ -1472,10 +1374,9 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
 
     # ── Update Toast notification ────────────────────────────────────────────
     dbc.Toast(
-        [html.I(className="fas fa-check-circle me-2 text-success"),
-         "Analysis updated — see results below."],
+        "",
         id="update-toast",
-        header="Results Ready",
+        header="Updating analysis",
         is_open=False,
         dismissable=True,
         duration=4000,
@@ -1891,7 +1792,7 @@ def predict(contents, n_load_example, filename):
         ], color="info", className="py-2 px-3",
            style={"fontSize": "0.85rem", "borderRadius": "8px"}),
         html.Hr(style={"borderColor": "#dee2e6"})
-    ]), {'df_features': df.to_dict('records'), 'pred_df': pred_df.to_dict('records'), 'scaled_df': df_scaled.to_dict('records'), 'mask': mask.values.tolist(), 'coefficients': coefficients_np}, \
+    ]), {'analysis_id': uuid4().hex, 'df_features': df.to_dict('records'), 'pred_df': pred_df.to_dict('records'), 'scaled_df': df_scaled.to_dict('records'), 'mask': mask.values.tolist(), 'coefficients': coefficients_np}, \
         dbc.Badge([html.I(className="fas fa-check-circle me-1"), "Patients data uploaded"],
                   color="success", className="mt-2 px-3 py-2 w-100 text-start"), \
         dbc.Badge([html.I(className="fas fa-check-circle me-1"), f"{filename} uploaded"],
@@ -2038,7 +1939,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
         X_and_mask_test = X_and_mask_eval[i].reshape(1, -1)
 
         result = conformal_mortality_prediction(
-            model_original=model_copy,
+            model_original=model,
             X_and_mask=data_calibration_scaled_with_mask,
             E_train=Event_status_calibration,
             T_train=Event_time_calibration,
@@ -2077,7 +1978,7 @@ def plot_mortality(active_cell, alpha_value, memory_calibration, interval_method
             single_input,
             single_mask,
             alpha=alpha_value,
-            label='Mortality Curve'
+            label='Mortality Curve', cache_scope=memory.get('analysis_id')
         )
         lower = np.clip(mc_lo[0, :display_horizon], 0, 1).tolist()
         upper = np.clip(mc_hi[0, :display_horizon], 0, 1).tolist()
@@ -2184,7 +2085,7 @@ def plot_trajectory(active_cell, alpha_value, memory, window_width, interval_met
             person_id=i,
             alpha=alpha_value,
             n_samples=1000,
-            label='Trajectory (original)',
+            label='Trajectory (original)', cache_scope=memory.get('analysis_id'),
         )
         original_band = {'lower': lo_t, 'upper': up_t}
 
@@ -2316,9 +2217,17 @@ def toggle_slider_visibility_updated(applied_edits, calib_data, interval_method,
     return {"display": "none"}
 
 
+def updated_plot_error(error):
+    logging.getLogger(__name__).exception("Could not update analysis output")
+    edits = dash.ctx.inputs.get("applied-edits.data") or {}
+    return [dash.no_update] * (len(dash.ctx.outputs_list) - 1) + [
+        {"revision": edits.get("revision"), "failed": True}
+    ]
+
+
 @app.callback(
     Output('mortality-plot-updated', 'children'),
-    Output('Current-coefficients', 'data'),
+    Output('mortality-update-done', 'data'),
     Input('applied-edits', 'data'),
     Input('alpha-slider-updated', 'value'),
     Input('memory-calibration', 'data'),
@@ -2328,6 +2237,7 @@ def toggle_slider_visibility_updated(applied_edits, calib_data, interval_method,
     State('memory-predictions', 'data'),
     State('window-width-store', 'data'),
     State('update-ran', 'data'),
+    on_error=updated_plot_error,
     prevent_initial_call=True
 )
 def update_mortality(edits, alpha_value, memory_calibration, index, current_mortality, interval_method, memory_current, window_width, update_ran):
@@ -2370,15 +2280,12 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
     df_raw_feature_scaled_with_mask = np.concatenate((df_raw_feature_scaled.values, mask), axis=1)
     mask_tensor = paddle.to_tensor(mask.to_numpy().astype('float32'))
     input_tensor = paddle.to_tensor(df_raw_feature_scaled.values.astype('float32'))
-    predictions, coefficients = model.predict(input_tensor, mask_tensor)
+    predictions = model.predict_mortality(input_tensor, mask_tensor)
     
     predictions = predictions[:, 0, :].numpy()
     mortality = np.cumsum(predictions, axis=1)
     mortality[:, -1] = 1
     
-    coefficients_np = [c.numpy().tolist() for c in coefficients]
-
-
     display_horizon = DEFAULT_MORTALITY_DISPLAY_HORIZON
     y = mortality[0, :display_horizon]
     if current_mortality is None:
@@ -2424,7 +2331,7 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
         X_and_mask_test = df_raw_feature_scaled_with_mask 
         
         result = conformal_mortality_prediction(
-            model_original=model_copy,
+            model_original=model,
             X_and_mask=data_calibration_scaled_with_mask,
             E_train=Event_status_calibration,
             T_train=Event_time_calibration,
@@ -2435,13 +2342,13 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
         lower_update = result['corrected_lower_bounds']
         upper_update = result['corrected_upper_bounds']
 
-        df_scaled = pd.DataFrame(memory_current['scaled_df'])
+        df_scaled = pd.DataFrame(memory_current['scaled_df'], columns=model_columns)
         mask = pd.DataFrame(memory_current['mask'],dtype='float32')
         X_and_mask_eval = np.concatenate((df_scaled.values, mask.values), axis=1)
         
         X_and_mask_test_current = X_and_mask_eval[index].reshape(1, -1)
         result_current = conformal_mortality_prediction(
-            model_original=model_copy,
+            model_original=model,
             X_and_mask=data_calibration_scaled_with_mask,
             E_train=Event_status_calibration,
             T_train=Event_time_calibration,
@@ -2488,12 +2395,12 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
 
     elif plot_mc:
         # Simultaneous uncertainty band for original patient
-        df_scaled = pd.DataFrame(memory_current['scaled_df'])
+        df_scaled = pd.DataFrame(memory_current['scaled_df'], columns=model_columns)
         mask_orig = pd.DataFrame(memory_current['mask'], dtype='float32')
         i = index
         orig_input = paddle.to_tensor(df_scaled.values[i:i+1].astype('float32'))
         orig_mask = paddle.to_tensor(mask_orig.values[i:i+1].astype('float32'))
-        lower_orig, upper_orig, mc_mean_orig = mc_dropout_predict(model_copy, orig_input, orig_mask, alpha=alpha_value, label='Original Patient')
+        lower_orig, upper_orig, mc_mean_orig = mc_dropout_predict(model_copy, orig_input, orig_mask, alpha=alpha_value, label='Original Patient', cache_scope=memory_current.get('analysis_id'))
         lower_orig = lower_orig[0, :display_horizon]
         upper_orig = upper_orig[0, :display_horizon]
         mc_mean_orig = mc_mean_orig[0, :display_horizon]
@@ -2518,7 +2425,7 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
         ])
 
         # Simultaneous uncertainty band for updated patient
-        lower_upd, upper_upd, mc_mean_upd = mc_dropout_predict(model_copy, input_tensor, mask_tensor, alpha=alpha_value, label='Updated Patient')
+        lower_upd, upper_upd, mc_mean_upd = mc_dropout_predict(model_copy, input_tensor, mask_tensor, alpha=alpha_value, label='Updated Patient', cache_scope=memory_current.get('analysis_id'))
         lower_upd = lower_upd[0, :display_horizon]
         upper_upd = upper_upd[0, :display_horizon]
         mc_mean_upd = mc_mean_upd[0, :display_horizon]
@@ -2598,7 +2505,7 @@ def update_mortality(edits, alpha_value, memory_calibration, index, current_mort
         interval_lower = lower_upd.tolist()
         interval_upper = upper_upd.tolist()
     kpi_cards = create_kpi_cards(y, interval_lower, interval_upper, accent_color="#C8102E")
-    return [kpi_cards, dcc.Graph(figure=fig, config={'displayModeBar': False, 'responsive': True}, style={"width": "100%"}), html.Hr()], {'coefficients': coefficients_np} 
+    return [kpi_cards, dcc.Graph(figure=fig, config={'displayModeBar': False, 'responsive': True}, style={"width": "100%"}), html.Hr()], {'revision': edits['revision']}
 
 
 @app.callback(
@@ -2619,6 +2526,7 @@ def control_interval_visibility_updated(alpha_value, memory_calibration, applied
 
 @app.callback(
     Output('trajectory-plot-updated', 'children'),
+    Output('trajectory-update-done', 'data'),
     Input('applied-edits', 'data'),
     Input('alpha-slider-updated', 'value'),
     State('memory-predictions', 'data'),
@@ -2626,6 +2534,7 @@ def control_interval_visibility_updated(alpha_value, memory_calibration, applied
     State('window-width-store', 'data'),
     State('interval-method-selector', 'value'),
     State('update-ran', 'data'),
+    on_error=updated_plot_error,
     prevent_initial_call=True
 )
 def update_plot_trajectory(edits, alpha_value, memory, index, window_width, interval_method, update_ran):
@@ -2670,7 +2579,7 @@ def update_plot_trajectory(edits, alpha_value, memory, index, window_width, inte
             person_id=index,
             alpha=alpha_value,
             n_samples=1000,
-            label='Trajectory (original)',
+            label='Trajectory (original)', cache_scope=memory.get('analysis_id'),
         )
         original_band = {'lower': lo_o, 'upper': up_o}
 
@@ -2681,7 +2590,7 @@ def update_plot_trajectory(edits, alpha_value, memory, index, window_width, inte
             person_id=index,
             alpha=alpha_value,
             n_samples=1000,
-            label='Trajectory (updated)',
+            label='Trajectory (updated)', cache_scope=memory.get('analysis_id'),
         )
         updated_band = {'lower': lo_u, 'upper': up_u}
 
@@ -2695,15 +2604,17 @@ def update_plot_trajectory(edits, alpha_value, memory, index, window_width, inte
         updated_band=updated_band,
         alpha=alpha_value,
     )
-    return [dcc.Graph(figure=fig, config={'displayModeBar': False, 'responsive': True}, style={"width": "100%"}), html.Hr()]
+    return [dcc.Graph(figure=fig, config={'displayModeBar': False, 'responsive': True}, style={"width": "100%"}), html.Hr()], {'revision': edits['revision']}
 
 @app.callback(
     Output('shap-plot-updated', 'children'),
+    Output('shap-update-done', 'data'),
     Input('applied-edits', 'data'),
     State('memory-predictions', 'data'),
     State('current-patient-index', 'data'),
     State('current-order', 'data'),
     State('edited-row', 'data'),
+    on_error=updated_plot_error,
     prevent_initial_call=True
 )
 def update_shap(edits, memory, index, current_order, original_row):
@@ -2777,18 +2688,28 @@ def update_shap(edits, memory, index, current_order, original_row):
             'boxShadow': '0 2px 8px rgba(230,57,70,.12)'
         }),
         html.Hr(style={"borderColor": "#dee2e6"})
-    ])
+    ]), {'revision': edits['revision']}
 
 
 
-# ── Toast: show when Update Analysis is clicked ─────────────────────────────
-@app.callback(
-    Output('update-toast', 'is_open'),
-    Input('applied-edits', 'data'),
-    prevent_initial_call=True
+app.clientside_callback(
+    ClientsideFunction(namespace="analysisFeedback", function_name="start"),
+    Output("update-request", "data"),
+    Input("update-shap-button", "n_clicks"),
+    Input("x-table", "active_cell"),
+    prevent_initial_call=True,
 )
-def show_update_toast(applied_edits):
-    return True
+
+app.clientside_callback(
+    ClientsideFunction(namespace="analysisFeedback", function_name="finish"),
+    Output("update-shap-button", "disabled"),
+    Input("update-rejected", "data"),
+    Input("mortality-update-done", "data"),
+    Input("trajectory-update-done", "data"),
+    Input("shap-update-done", "data"),
+    State("update-request", "data"),
+    prevent_initial_call=True,
+)
 
 
 # ── Auto-scroll to updated results after update ──────────────────────────────
@@ -2885,21 +2806,32 @@ def filter_editor_rows(search, rows):
     return hidden, not rows or not all(hidden)
 
 
+def edit_submission_error(error):
+    logging.getLogger(__name__).exception("Could not submit feature edits")
+    return dash.no_update, "Could not submit this update. Please try again.", {
+        "revision": dash.ctx.inputs.get("update-request.data")
+    }
+
+
 @app.callback(
     Output("applied-edits", "data"),
     Output("feature-edit-error", "children"),
-    Input("update-shap-button", "n_clicks"),
+    Output("update-rejected", "data"),
+    Input("update-request", "data"),
     Input("x-table", "active_cell"),
     State({"type": "edit-value", "feature": ALL}, "value"),
     State({"type": "edit-observed", "feature": ALL}, "value"),
     State("current-patient-index", "data"),
+    on_error=edit_submission_error,
     prevent_initial_call=True,
 )
 def apply_feature_edits(n_clicks, active_cell, values, observed, index):
     if dash.ctx.triggered_id == "x-table":
-        return dash.no_update, ""
-    if not n_clicks or not active_cell or index != active_cell["row"]:
+        return dash.no_update, "", dash.no_update
+    if not n_clicks or not active_cell:
         raise dash.exceptions.PreventUpdate
+    if index != active_cell["row"]:
+        return dash.no_update, "Please wait for the selected patient to load.", {"revision": n_clicks}
     # Dash pairs each wildcard value with the ID of the component that supplied it.
     value_fields, observed_fields = dash.ctx.states_list[:2]
     value_map = {field["id"]["feature"]: value for field, value in zip(value_fields, values)}
@@ -2907,8 +2839,8 @@ def apply_feature_edits(n_clicks, active_cell, values, observed, index):
     try:
         edits = collect_feature_edits(value_map, observed_map)
     except ValueError as error:
-        return dash.no_update, str(error)
-    return {"patient_index": index, "values": edits, "revision": n_clicks}, ""
+        return dash.no_update, str(error), {"revision": n_clicks}
+    return {"patient_index": index, "values": edits, "revision": n_clicks}, "", dash.no_update
 
 
 @app.callback(

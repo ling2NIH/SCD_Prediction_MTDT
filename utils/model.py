@@ -202,47 +202,29 @@ class ModelDeepHit_Multitask(nn.Layer):
                              #self.ae_out_dim, self.active_fn, self.initial_W, keep_prob=1)
     
     #@paddle.jit.to_static(input_spec=[paddle.static.InputSpec(shape=[None, input_dims['x_dim']], dtype='float32')])
-    def forward(self, x, mask):
-        # Autoencoder
+    def encode_features(self, x, mask):
+        encoded = self.autoencoder.encode(x, mask)
+        return self.linear_layer(encoded).squeeze(-1)
 
-        ae_out, _= self.autoencoder(x, mask = mask)
-        
-        ae_out = self.linear_layer(ae_out)  # (batch_size, input_dim, 1)
-        ae_out = ae_out.squeeze(-1)  # (batch_size, input_dim)
-
-        #ae_out = self.pooling_layer(ae_out.transpose([0, 2, 1])).squeeze(-1)
-
-        # Shared Network
-        shared_out = self.shared_net(ae_out)
-        #print(f"shared_out shape: {shared_out.shape}")  # Debug print
-        
-        h = paddle.concat([ae_out, shared_out], axis=1)
-        #print(f"h shape after concat: {h.shape}")  # Debug print
-
-        # Cause-Specific Networks
-        out_list = [cs_net(h) for cs_net in self.cs_nets]
-        out = paddle.concat(out_list, axis=1)
-        #print(f"out shape after CS networks: {out.shape}")  # Debug print
-
+    def forward_encoded(self, features, mortality_only=False):
+        shared = self.shared_net(features)
+        h = paddle.concat([features, shared], axis=1)
+        out = paddle.concat([net(h) for net in self.cs_nets], axis=1)
         out = F.dropout(out, p=self.keep_prob, training=self.training)
-        #print(f"out shape after dropout: {out.shape}")  # Debug print
+        out = self.softmax(self.output_layer(out).reshape([-1, self.num_Event, self.num_Category]))
+        if mortality_only:
+            return out
+        return out, [net(h) for net in self.outcome_pred_nets]
 
-        # Output Layer
-        out = self.output_layer(out)
-        #print(f"out shape before reshape: {out.shape}")  # Debug print
-        #out = self.output_bn(out)
+    def forward(self, x, mask):
+        out, coefficients = self.forward_encoded(self.encode_features(x, mask))
+        self.out, self.outcome_preds = out, coefficients  # Used by the training losses.
+        return out, coefficients
 
-        out = self.softmax(paddle.reshape(out, [-1, self.num_Event, self.num_Category]))
-        #print(f"out shape after reshape: {out.shape}")  # Debug print
-
-        self.out = out
-
-
-        self.outcome_preds = [net(h) for net in self.outcome_pred_nets]
-        
-       
-
-        return self.out, self.outcome_preds
+    def predict_mortality(self, x, mask):
+        self.eval()
+        with paddle.no_grad():
+            return self.forward_encoded(self.encode_features(x, mask), mortality_only=True)
 
     def compute_loss(self, k, t, fc_mask1, fc_mask2, alpha, beta, gamma, delta, eta, 
                     outcomes_true, outcome_preds, outcome_configs, missing_mask, basis):
@@ -943,13 +925,14 @@ class DTA_AE(nn.Layer):
             for _ in range(num_layers)
         ])
 
-    def forward(self, x, mask=None):
-        """ x: (batch_size, input_dim) """
+    def encode(self, x, mask=None):
         for layer in self.encoder_layers:
             x = layer(x, mask)
+        return x
 
-        encoded_output = x  # (batch_size, input_dim, hidden_dim2)
-
+    def forward(self, x, mask=None):
+        encoded_output = self.encode(x, mask)
+        x = encoded_output
         for layer in self.decoder_layers:
             x = layer(x)
 
