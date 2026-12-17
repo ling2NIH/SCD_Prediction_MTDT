@@ -651,6 +651,7 @@ def get_waterfall_base64(X_and_mask_eval,df_combined_with_mask_eval,index, order
 #################################### Dash app #################################
 
 # Initialize Dash app
+APP_VERSION = "1.4"
 BRAND_COLOR   = "#003087"   # NHLBI deep navy
 ACCENT_COLOR  = "#0067B1"   # NHLBI medium blue
 DANGER_COLOR  = "#C8102E"   # NHLBI red
@@ -963,7 +964,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
                                              "marginLeft": "0.4rem"}),
                         ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap"}),
                         html.P(
-                            "App v1.3  ·  Model: Multi-Task DeepHit v2.14  ·  Flexible Prediction Intervals  ·  SHAP Explainability",
+                            f"App v{APP_VERSION}  ·  Model: Multi-Task DeepHit v2.14  ·  Flexible Prediction Intervals  ·  SHAP Explainability",
                             className="app-header-sub",
                             style={"color": "rgba(255,255,255,.65)", "marginTop": "6px",
                                    "fontSize": "0.85rem", "marginBottom": "0"}
@@ -1427,7 +1428,7 @@ app.layout = dbc.Container(fluid=True, style={"padding": "0 20px 20px"}, childre
             html.Span("  ·  ", style={"opacity": ".5"}),
             html.Span([
                 html.I(className="fas fa-tag me-2"),
-                "v1.3"
+                f"v{APP_VERSION}"
             ]),
         ])
     ))

@@ -1,4 +1,15 @@
+# Sickle Cell Disease Mortality Prediction
 
+## v1.4 · 2026-12-10
+
+This release uses Multi-Task DeepHit v2.14.
+
+- Updated the downloadable example patient profiles.
+- The prediction and calibration CSV templates, feature editor, and five-year mortality SHAP plots use clinical variable names and units where applicable. Uploads also accept the original column names.
+- **Edit Features** displays two columns on wider screens and one on smaller screens. Select a category for sex, genotype, or ethnicity. Clear **Observed** to mark a value as missing.
+- **Update Analysis** shows a status message immediately and confirms when the mortality, trajectory, and SHAP results are ready.
+- Mortality and trajectory uncertainty bands now use the same 1,000 Monte Carlo dropout draws for each patient input, reducing computation on the first analysis as well as after edits.
+- On mobile, mortality charts have more compact legends and the sampling progress indicator shows the estimated time remaining.
 
 ----------- v1.3 -----------
 - Powered by Multi-Task DeepHit v2.14.
@@ -44,10 +55,3 @@
 - The app provides 15-year mortality prediction and cumulative mortality plots.
 - SHAP waterfall plots highlight the most influential risk factors for 5-year mortality. Users can click on a patient row to view the contribution of each risk factor.
 - Users can edit patient features to check how predicted 5-year mortality and feature importance change accordingly.
-## Manuscript examples
-
-The five downloadable example profiles include their full-precision numeric inputs and two optional metadata columns. `Imputed features` lists semicolon-separated model feature keys for numeric values that were imputed at baseline. The feature editor shows these estimates with the Observed box cleared. A hypothetical edit can change an imputed value while retaining its original observation flag. Checking Observed marks it as measured.
-
-`Manuscript preprocessing` records the original cohort convention. The development baseline and counterfactual edits used population standard deviations from the 598 training patients. The external baseline used sample standard deviations. For ordinary uploads, omit both metadata columns to use the standard input processing. Blank features remain missing.
-
-The risk model computes every displayed probability from the inputs. For the exact Figure 4C baseline, the waterfall reuses the published cohort-wide SHAP attribution after checking the input and model output. Edited profiles are explained using a new sampling run in the baseline feature order. Figure 4D changes eGFR to 35, LV end-systolic volume index to 47, estimated RV systolic pressure to 60, alkaline phosphatase to 220 and estimated RA pressure to 10.
